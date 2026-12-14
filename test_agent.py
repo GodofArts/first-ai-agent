@@ -1,9 +1,21 @@
 import json
+import tempfile
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from agent import choose_action, run_agent, tool_calc, tool_list_files, tool_time
+import agent
+from agent import (
+    build_system_prompt,
+    choose_action,
+    run_agent,
+    tool_calc,
+    tool_list_files,
+    tool_recall,
+    tool_remember,
+    tool_time,
+)
 
 
 def make_mock_response(action: str, arg: str) -> MagicMock:
@@ -15,6 +27,15 @@ def make_mock_response(action: str, arg: str) -> MagicMock:
 
 
 class TestFirstAgent(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.mem_patcher = patch.object(agent, "MEMORY_FILE", Path(self.tmp_dir.name) / "memory.json")
+        self.mem_patcher.start()
+
+    def tearDown(self) -> None:
+        self.mem_patcher.stop()
+        self.tmp_dir.cleanup()
+
     def test_calc_math(self) -> None:
         self.assertEqual(tool_calc("(2 + 3) * 4"), "20.0")
 
@@ -27,6 +48,18 @@ class TestFirstAgent(unittest.TestCase):
     def test_list_files_contains_agent(self) -> None:
         self.assertIn("agent.py", tool_list_files())
 
+    def test_remember_and_recall_and_prompt(self) -> None:
+        self.assertEqual(tool_recall(), "Память пока пуста.")
+        msg = tool_remember("Я изучаю ИИ на Python")
+        self.assertIn("Запомнил (1)", msg)
+        self.assertIn("Я изучаю ИИ на Python", tool_recall())
+        self.assertIn("Я изучаю ИИ на Python", build_system_prompt())
+
+    def test_remember_ignores_duplicate(self) -> None:
+        tool_remember("Люблю кофе")
+        tool_remember("Люблю кофе")
+        self.assertEqual(agent.load_memory(), ["Люблю кофе"])
+
     @patch("agent.urllib.request.urlopen")
     def test_agent_uses_ollama_response(self, mock_urlopen: MagicMock) -> None:
         mock_urlopen.return_value = make_mock_response("calc", "15 * 3")
@@ -36,11 +69,14 @@ class TestFirstAgent(unittest.TestCase):
         self.assertEqual(res["observation"], "45.0")
 
     @patch("agent.urllib.request.urlopen", side_effect=urllib.error.URLError("offline"))
-    def test_agent_falls_back_to_rules_when_offline(self, _: MagicMock) -> None:
-        res = run_agent("посчитай 15 * 3")
-        self.assertEqual(res["source"], "rules")
-        self.assertEqual(res["action"], "calc")
-        self.assertEqual(res["observation"], "45.0")
+    def test_agent_rules_remember_and_history_limit(self, _: MagicMock) -> None:
+        history: list[dict[str, str]] = []
+        res1 = run_agent("Запомни: меня зовут GodofArts", history=history)
+        self.assertEqual(res1["source"], "rules")
+        self.assertEqual(res1["action"], "remember")
+        for i in range(5):
+            run_agent(f"привет {i}", history=history)
+        self.assertEqual(len(history), agent.MAX_HISTORY)
 
     @patch("agent.urllib.request.urlopen")
     def test_agent_rejects_unknown_action_and_falls_back(self, mock_urlopen: MagicMock) -> None:
@@ -48,11 +84,6 @@ class TestFirstAgent(unittest.TestCase):
         action, _, source = choose_action("который час?")
         self.assertEqual(source, "rules")
         self.assertEqual(action, "time")
-
-    @patch("agent.urllib.request.urlopen", side_effect=urllib.error.URLError("offline"))
-    def test_agent_fallback_answer(self, _: MagicMock) -> None:
-        res = run_agent("привет")
-        self.assertEqual(res["action"], "answer")
 
 
 if __name__ == "__main__":

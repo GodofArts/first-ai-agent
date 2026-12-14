@@ -8,17 +8,21 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+MEMORY_FILE = BASE_DIR / "memory.json"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+MAX_HISTORY = 6
 
-SYSTEM_PROMPT = (
+BASE_SYSTEM_PROMPT = (
     "Ты маршрутизатор ИИ-агента. Выбери ОДНО действие и верни строго JSON "
     'вида {"action": "...", "arg": "..."}.\n'
     "Доступные действия:\n"
     '- "calc": математика. В arg передай ТОЛЬКО выражение из запроса (например "15 * 3"), НЕ вычисляй сам.\n'
     '- "time": текущее время и дата. В arg передай "".\n'
     '- "files": список файлов в папке. В arg передай "".\n'
-    '- "answer": любой другой вопрос или приветствие. В arg напиши краткий ответ на русском.'
+    '- "remember": пользователь просит запомнить факт. В arg передай сам факт кратко.\n'
+    '- "recall": пользователь спрашивает, что ты помнишь / список памяти. В arg передай "".\n'
+    '- "answer": любой другой вопрос или общение. В arg напиши краткий ответ на русском, учитывая историю и память.'
 )
 
 OPS = {
@@ -27,6 +31,31 @@ OPS = {
     ast.Mult: operator.mul,
     ast.Div: operator.truediv,
 }
+
+
+def load_memory() -> list[str]:
+    if not MEMORY_FILE.exists():
+        return []
+    try:
+        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        return [str(item) for item in data] if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_memory(items: list[str]) -> None:
+    MEMORY_FILE.write_text(
+        json.dumps(items, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def build_system_prompt() -> str:
+    memories = load_memory()
+    if not memories:
+        return BASE_SYSTEM_PROMPT
+    facts = "\n".join(f"- {item}" for item in memories)
+    return f"{BASE_SYSTEM_PROMPT}\n\nДолговременная память о пользователе:\n{facts}"
 
 
 def eval_math(node: ast.AST) -> float:
@@ -57,15 +86,40 @@ def tool_list_files(_: str = "") -> str:
     return ", ".join(files) if files else "Папка пуста"
 
 
+def tool_remember(fact: str) -> str:
+    clean_fact = fact.strip()
+    if not clean_fact:
+        return "Нечего запоминать: передан пустой текст."
+    items = load_memory()
+    if clean_fact not in items:
+        items.append(clean_fact)
+        save_memory(items)
+    return f"Запомнил ({len(items)}): {clean_fact}"
+
+
+def tool_recall(_: str = "") -> str:
+    items = load_memory()
+    if not items:
+        return "Память пока пуста."
+    return "; ".join(f"{i}. {item}" for i, item in enumerate(items, start=1))
+
+
 TOOLS = {
     "calc": tool_calc,
     "time": tool_time,
     "files": tool_list_files,
+    "remember": tool_remember,
+    "recall": tool_recall,
 }
 
 
 def choose_action_rules(user_text: str) -> tuple[str, str]:
     text = user_text.lower().strip()
+    if text.startswith("запомни"):
+        fact = user_text.strip()[len("запомни"):].lstrip(" :,.-")
+        return "remember", fact
+    if any(word in text for word in ("память", "помнишь")):
+        return "recall", ""
     if any(word in text for word in ("время", "час", "дата")):
         return "time", ""
     if any(word in text for word in ("файл", "папк", "список")):
@@ -73,16 +127,17 @@ def choose_action_rules(user_text: str) -> tuple[str, str]:
     math_part = "".join(ch for ch in text if ch in "0123456789+-*/.() ")
     if any(op in math_part for op in "+-*/") and any(c.isdigit() for c in math_part):
         return "calc", math_part
-    return "answer", "Я пока умею: считать (например `12 * 5`), показывать время и список файлов."
+    return "answer", "Я умею: считать, показывать время/файлы и запоминать факты ('запомни ...')."
 
 
-def choose_action_llm(user_text: str) -> tuple[str, str]:
+def choose_action_llm(user_text: str, history: list[dict[str, str]] | None = None) -> tuple[str, str]:
+    messages = [{"role": "system", "content": build_system_prompt()}]
+    if history:
+        messages.extend(history[-MAX_HISTORY:])
+    messages.append({"role": "user", "content": user_text})
     payload = {
         "model": OLLAMA_MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_text},
-        ],
+        "messages": messages,
         "stream": False,
         "think": False,
         "format": "json",
@@ -105,30 +160,32 @@ def choose_action_llm(user_text: str) -> tuple[str, str]:
     return action, arg
 
 
-def choose_action(user_text: str) -> tuple[str, str, str]:
+def choose_action(user_text: str, history: list[dict[str, str]] | None = None) -> tuple[str, str, str]:
     try:
-        action, arg = choose_action_llm(user_text)
+        action, arg = choose_action_llm(user_text, history=history)
         return action, arg, "ollama"
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
         action, arg = choose_action_rules(user_text)
         return action, arg, "rules"
 
 
-def run_agent(user_text: str) -> dict[str, str]:
-    action, arg, source = choose_action(user_text)
+def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> dict[str, str]:
+    action, arg, source = choose_action(user_text, history=history)
     if action == "answer":
-        return {
-            "source": source,
-            "thought": "Инструмент не нужен",
-            "action": action,
-            "observation": "-",
-            "reply": arg,
-        }
-    observation = TOOLS[action](arg)
-    reply = f"Результат ({action}): {observation}"
+        observation = "-"
+        thought = "Инструмент не нужен"
+        reply = arg
+    else:
+        observation = TOOLS[action](arg)
+        thought = f"Нужен инструмент {action}"
+        reply = f"Результат ({action}): {observation}"
+    if history is not None:
+        history.append({"role": "user", "content": user_text})
+        history.append({"role": "assistant", "content": reply})
+        del history[:-MAX_HISTORY]
     return {
         "source": source,
-        "thought": f"Нужен инструмент {action}",
+        "thought": thought,
         "action": action,
         "observation": observation,
         "reply": reply,
@@ -136,11 +193,12 @@ def run_agent(user_text: str) -> dict[str, str]:
 
 
 if __name__ == "__main__":
-    print(f"Первый ИИ-агент (Шаг 2, модель {OLLAMA_MODEL}). Введите 'выход' для завершения.")
+    chat_history: list[dict[str, str]] = []
+    print(f"Первый ИИ-агент (Шаг 3: память + {OLLAMA_MODEL}). Введите 'выход' для завершения.")
     while True:
         query = input("Вы: ").strip()
         if query.lower() in ("выход", "exit", "quit"):
             break
-        result = run_agent(query)
+        result = run_agent(query, history=chat_history)
         print(f"[{result['source']}] [Мысль] {result['thought']} -> [Действие] {result['action']}")
         print(f"Агент: {result['reply']}\n")
