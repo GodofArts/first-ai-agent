@@ -8,10 +8,12 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+WORKSPACE_DIR = Path(r"C:\dev\Antigravity")
 MEMORY_FILE = BASE_DIR / "memory.json"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
 MAX_HISTORY = 6
+MAX_FILES = 30
 
 BASE_SYSTEM_PROMPT = (
     "Ты маршрутизатор ИИ-агента. Выбери ОДНО действие и верни строго JSON "
@@ -19,7 +21,7 @@ BASE_SYSTEM_PROMPT = (
     "Доступные действия:\n"
     '- "calc": математика. В arg передай ТОЛЬКО выражение из запроса (например "15 * 3"), НЕ вычисляй сам.\n'
     '- "time": текущее время и дата. В arg передай "".\n'
-    '- "files": список файлов в папке. В arg передай "".\n'
+    '- "files": список файлов в папке. В arg передай имя или путь папки из вопроса (например "Games" или "C:\\\\Games"), либо "" если папка не указана.\n'
     '- "remember": пользователь просит запомнить факт. В arg передай сам факт кратко.\n'
     '- "recall": пользователь спрашивает, что ты помнишь / список памяти. В arg передай "".\n'
     '- "answer": любой другой вопрос или общение. В arg напиши краткий ответ на русском, учитывая историю и память.'
@@ -84,12 +86,43 @@ def tool_time(_: str = "") -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def tool_list_files(_: str = "") -> str:
-    files = sorted(
-        p.name for p in BASE_DIR.iterdir()
-        if not p.name.startswith(".") and p.name != "__pycache__"
-    )
-    return ", ".join(files) if files else "Папка пуста"
+def resolve_folder(folder: str) -> Path | None:
+    clean = folder.strip().strip('"\' ')
+    if not clean:
+        return BASE_DIR
+    direct = Path(clean)
+    if direct.is_absolute():
+        return direct if direct.is_dir() else None
+    candidates = [
+        BASE_DIR / clean,
+        Path("C:/") / clean,
+        WORKSPACE_DIR / clean,
+        Path.home() / clean,
+    ]
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return None
+
+
+def tool_list_files(folder: str = "") -> str:
+    target = resolve_folder(folder)
+    if target is None:
+        return f"Папка '{folder.strip()}' не найдена. Сообщи об этом пользователю."
+    try:
+        items = sorted(
+            (p.name + "/" if p.is_dir() else p.name)
+            for p in target.iterdir()
+            if not p.name.startswith(".") and p.name != "__pycache__"
+        )
+    except OSError as err:
+        return f"Нет доступа к папке {target}: {err}"
+    if not items:
+        return f"Папка {target} пуста."
+    if len(items) > MAX_FILES:
+        shown = ", ".join(items[:MAX_FILES])
+        return f"Содержимое папки {target}: {shown} ... (и ещё {len(items) - MAX_FILES})"
+    return f"Содержимое папки {target}: {', '.join(items)}"
 
 
 def tool_remember(fact: str) -> str:

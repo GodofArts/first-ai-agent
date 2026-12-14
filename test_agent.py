@@ -50,7 +50,21 @@ class TestFirstAgent(unittest.TestCase):
         self.assertRegex(tool_time(), r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
     def test_list_files_contains_agent(self) -> None:
-        self.assertIn("agent.py", tool_list_files())
+        output = tool_list_files()
+        self.assertIn("agent.py", output)
+        self.assertIn(str(agent.BASE_DIR), output)
+
+    def test_list_files_custom_folder_and_missing(self) -> None:
+        sub = Path(self.tmp_dir.name) / "GamesTest"
+        sub.mkdir()
+        (sub / "demo.txt").write_text("hi", encoding="utf-8")
+        (sub / "SubDir").mkdir()
+        found = tool_list_files(str(sub))
+        self.assertIn(str(sub), found)
+        self.assertIn("demo.txt", found)
+        self.assertIn("SubDir/", found)
+        missing = tool_list_files("definitely_missing_folder_99999")
+        self.assertIn("не найдена", missing)
 
     def test_remember_and_recall_and_prompt(self) -> None:
         self.assertEqual(tool_recall(), "Память пока пуста.")
