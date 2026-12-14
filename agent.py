@@ -1,9 +1,25 @@
 import ast
+import json
 import operator
+import os
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+
+SYSTEM_PROMPT = (
+    "Ты маршрутизатор ИИ-агента. Выбери ОДНО действие и верни строго JSON "
+    'вида {"action": "...", "arg": "..."}.\n'
+    "Доступные действия:\n"
+    '- "calc": математика. В arg передай ТОЛЬКО выражение из запроса (например "15 * 3"), НЕ вычисляй сам.\n'
+    '- "time": текущее время и дата. В arg передай "".\n'
+    '- "files": список файлов в папке. В arg передай "".\n'
+    '- "answer": любой другой вопрос или приветствие. В arg напиши краткий ответ на русском.'
+)
 
 OPS = {
     ast.Add: operator.add,
@@ -48,7 +64,7 @@ TOOLS = {
 }
 
 
-def choose_action(user_text: str) -> tuple[str, str]:
+def choose_action_rules(user_text: str) -> tuple[str, str]:
     text = user_text.lower().strip()
     if any(word in text for word in ("время", "час", "дата")):
         return "time", ""
@@ -60,21 +76,71 @@ def choose_action(user_text: str) -> tuple[str, str]:
     return "answer", "Я пока умею: считать (например `12 * 5`), показывать время и список файлов."
 
 
+def choose_action_llm(user_text: str) -> tuple[str, str]:
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_text},
+        ],
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "options": {"num_ctx": 2048, "num_predict": 128, "temperature": 0},
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    decision = json.loads(raw["message"]["content"])
+    action = str(decision.get("action", "answer")).strip()
+    arg = str(decision.get("arg", "")).strip()
+    if action not in TOOLS and action != "answer":
+        raise ValueError(f"Неизвестное действие от LLM: {action}")
+    return action, arg
+
+
+def choose_action(user_text: str) -> tuple[str, str, str]:
+    try:
+        action, arg = choose_action_llm(user_text)
+        return action, arg, "ollama"
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+        action, arg = choose_action_rules(user_text)
+        return action, arg, "rules"
+
+
 def run_agent(user_text: str) -> dict[str, str]:
-    action, arg = choose_action(user_text)
+    action, arg, source = choose_action(user_text)
     if action == "answer":
-        return {"thought": "Инструмент не нужен", "action": action, "observation": "-", "reply": arg}
+        return {
+            "source": source,
+            "thought": "Инструмент не нужен",
+            "action": action,
+            "observation": "-",
+            "reply": arg,
+        }
     observation = TOOLS[action](arg)
     reply = f"Результат ({action}): {observation}"
-    return {"thought": f"Нужен инструмент {action}", "action": action, "observation": observation, "reply": reply}
+    return {
+        "source": source,
+        "thought": f"Нужен инструмент {action}",
+        "action": action,
+        "observation": observation,
+        "reply": reply,
+    }
 
 
 if __name__ == "__main__":
-    print("Первый ИИ-агент (Шаг 1). Введите 'выход' для завершения.")
+    print(f"Первый ИИ-агент (Шаг 2, модель {OLLAMA_MODEL}). Введите 'выход' для завершения.")
     while True:
         query = input("Вы: ").strip()
         if query.lower() in ("выход", "exit", "quit"):
             break
         result = run_agent(query)
-        print(f"[Мысль] {result['thought']} -> [Действие] {result['action']}")
+        print(f"[{result['source']}] [Мысль] {result['thought']} -> [Действие] {result['action']}")
         print(f"Агент: {result['reply']}\n")
