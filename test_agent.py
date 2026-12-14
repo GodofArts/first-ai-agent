@@ -18,12 +18,16 @@ from agent import (
 )
 
 
-def make_mock_response(action: str, arg: str) -> MagicMock:
-    body = json.dumps({"message": {"content": json.dumps({"action": action, "arg": arg})}}).encode("utf-8")
+def make_text_response(content: str) -> MagicMock:
+    body = json.dumps({"message": {"content": content}}).encode("utf-8")
     mock_resp = MagicMock()
     mock_resp.read.return_value = body
     mock_resp.__enter__.return_value = mock_resp
     return mock_resp
+
+
+def make_json_response(action: str, arg: str) -> MagicMock:
+    return make_text_response(json.dumps({"action": action, "arg": arg}))
 
 
 class TestFirstAgent(unittest.TestCase):
@@ -61,12 +65,28 @@ class TestFirstAgent(unittest.TestCase):
         self.assertEqual(agent.load_memory(), ["Люблю кофе"])
 
     @patch("agent.urllib.request.urlopen")
-    def test_agent_uses_ollama_response(self, mock_urlopen: MagicMock) -> None:
-        mock_urlopen.return_value = make_mock_response("calc", "15 * 3")
+    def test_agent_two_step_react_with_ollama(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.side_effect = [
+            make_json_response("calc", "15 * 3"),
+            make_text_response("Пятнадцать умножить на три будет 45."),
+        ]
         res = run_agent("умножь пятнадцать на три")
+        self.assertEqual(mock_urlopen.call_count, 2)
         self.assertEqual(res["source"], "ollama")
         self.assertEqual(res["action"], "calc")
         self.assertEqual(res["observation"], "45.0")
+        self.assertEqual(res["reply"], "Пятнадцать умножить на три будет 45.")
+
+    @patch("agent.urllib.request.urlopen")
+    def test_agent_falls_back_if_second_llm_call_fails(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.side_effect = [
+            make_json_response("calc", "15 * 3"),
+            urllib.error.URLError("timeout"),
+        ]
+        res = run_agent("умножь пятнадцать на три")
+        self.assertEqual(res["action"], "calc")
+        self.assertEqual(res["observation"], "45.0")
+        self.assertEqual(res["reply"], "Результат (calc): 45.0")
 
     @patch("agent.urllib.request.urlopen", side_effect=urllib.error.URLError("offline"))
     def test_agent_rules_remember_and_history_limit(self, _: MagicMock) -> None:
@@ -80,7 +100,7 @@ class TestFirstAgent(unittest.TestCase):
 
     @patch("agent.urllib.request.urlopen")
     def test_agent_rejects_unknown_action_and_falls_back(self, mock_urlopen: MagicMock) -> None:
-        mock_urlopen.return_value = make_mock_response("hack_nasa", "")
+        mock_urlopen.return_value = make_json_response("hack_nasa", "")
         action, _, source = choose_action("который час?")
         self.assertEqual(source, "rules")
         self.assertEqual(action, "time")

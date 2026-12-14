@@ -25,6 +25,12 @@ BASE_SYSTEM_PROMPT = (
     '- "answer": любой другой вопрос или общение. В arg напиши краткий ответ на русском, учитывая историю и память.'
 )
 
+REPLY_SYSTEM_PROMPT = (
+    "Ты дружелюбный ИИ-ассистент. Ответь пользователю живым и кратким русским языком, "
+    "СТРОГО сохраняя все точные числа, даты (в формате ГГГГ-ММ-ДД) и названия из результата инструмента. "
+    "Ничего не меняй и не выдумывай."
+)
+
 OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -50,12 +56,12 @@ def save_memory(items: list[str]) -> None:
     )
 
 
-def build_system_prompt() -> str:
+def build_system_prompt(base_prompt: str = BASE_SYSTEM_PROMPT) -> str:
     memories = load_memory()
     if not memories:
-        return BASE_SYSTEM_PROMPT
+        return base_prompt
     facts = "\n".join(f"- {item}" for item in memories)
-    return f"{BASE_SYSTEM_PROMPT}\n\nДолговременная память о пользователе:\n{facts}"
+    return f"{base_prompt}\n\nДолговременная память о пользователе:\n{facts}"
 
 
 def eval_math(node: ast.AST) -> float:
@@ -113,6 +119,38 @@ TOOLS = {
 }
 
 
+def call_ollama(
+    messages: list[dict[str, str]],
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.0,
+    num_predict: int = 128,
+) -> str:
+    payload: dict[str, object] = {
+        "model": OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "think": False,
+        "options": {
+            "num_ctx": 2048,
+            "num_predict": num_predict,
+            "temperature": temperature,
+        },
+    }
+    if json_mode:
+        payload["format"] = "json"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    return str(raw["message"]["content"]).strip()
+
+
 def choose_action_rules(user_text: str) -> tuple[str, str]:
     text = user_text.lower().strip()
     if text.startswith("запомни"):
@@ -131,33 +169,42 @@ def choose_action_rules(user_text: str) -> tuple[str, str]:
 
 
 def choose_action_llm(user_text: str, history: list[dict[str, str]] | None = None) -> tuple[str, str]:
-    messages = [{"role": "system", "content": build_system_prompt()}]
+    messages = [{"role": "system", "content": build_system_prompt(BASE_SYSTEM_PROMPT)}]
     if history:
         messages.extend(history[-MAX_HISTORY:])
     messages.append({"role": "user", "content": user_text})
-    payload = {
-        "model": OLLAMA_MODEL,
-        "messages": messages,
-        "stream": False,
-        "think": False,
-        "format": "json",
-        "options": {"num_ctx": 2048, "num_predict": 128, "temperature": 0},
-    }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    decision = json.loads(raw["message"]["content"])
+    content = call_ollama(messages, json_mode=True, temperature=0.0, num_predict=128)
+    decision = json.loads(content)
     action = str(decision.get("action", "answer")).strip()
     arg = str(decision.get("arg", "")).strip()
     if action not in TOOLS and action != "answer":
         raise ValueError(f"Неизвестное действие от LLM: {action}")
     return action, arg
+
+
+def synthesize_reply_llm(
+    user_text: str,
+    action: str,
+    observation: str,
+    history: list[dict[str, str]] | None = None,
+) -> str:
+    messages = [{"role": "system", "content": build_system_prompt(REPLY_SYSTEM_PROMPT)}]
+    if history:
+        messages.extend(history[-MAX_HISTORY:])
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                f"Вопрос пользователя: {user_text}\n"
+                f"Инструмент {action} вернул: {observation}\n"
+                "Сформулируй естественный краткий ответ на русском."
+            ),
+        }
+    )
+    reply = call_ollama(messages, json_mode=False, temperature=0.0, num_predict=200)
+    if not reply:
+        raise ValueError("Пустой ответ от LLM")
+    return reply
 
 
 def choose_action(user_text: str, history: list[dict[str, str]] | None = None) -> tuple[str, str, str]:
@@ -178,7 +225,13 @@ def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> di
     else:
         observation = TOOLS[action](arg)
         thought = f"Нужен инструмент {action}"
-        reply = f"Результат ({action}): {observation}"
+        if source == "ollama":
+            try:
+                reply = synthesize_reply_llm(user_text, action, observation, history=history)
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+                reply = f"Результат ({action}): {observation}"
+        else:
+            reply = f"Результат ({action}): {observation}"
     if history is not None:
         history.append({"role": "user", "content": user_text})
         history.append({"role": "assistant", "content": reply})
@@ -194,11 +247,14 @@ def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> di
 
 if __name__ == "__main__":
     chat_history: list[dict[str, str]] = []
-    print(f"Первый ИИ-агент (Шаг 3: память + {OLLAMA_MODEL}). Введите 'выход' для завершения.")
+    print(f"Первый ИИ-агент (Шаг 4: ReAct + память + {OLLAMA_MODEL}). Введите 'выход' для завершения.")
     while True:
         query = input("Вы: ").strip()
         if query.lower() in ("выход", "exit", "quit"):
             break
         result = run_agent(query, history=chat_history)
-        print(f"[{result['source']}] [Мысль] {result['thought']} -> [Действие] {result['action']}")
+        print(
+            f"[{result['source']}] [Мысль] {result['thought']} -> "
+            f"[Действие] {result['action']} -> [Наблюдение] {result['observation']}"
+        )
         print(f"Агент: {result['reply']}\n")
