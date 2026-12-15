@@ -79,6 +79,18 @@ class TestWebInterface(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(web.CHAT_HISTORY, [])
 
+    def test_memory_delete_endpoint(self) -> None:
+        agent.tool_remember("Первый факт")
+        agent.tool_remember("Второй факт")
+        status, data = self.request_json("POST", "/api/memory/delete", {"index": 1})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["memory"], ["Второй факт"])
+
+        bad_status, bad_data = self.request_json("POST", "/api/memory/delete", {})
+        self.assertEqual(bad_status, 400)
+        self.assertIn("error", bad_data)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

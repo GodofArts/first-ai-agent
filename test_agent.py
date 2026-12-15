@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -11,9 +12,14 @@ from agent import (
     choose_action,
     run_agent,
     tool_calc,
+    tool_find,
+    tool_forget,
     tool_list_files,
+    tool_open_folder,
+    tool_read_file,
     tool_recall,
     tool_remember,
+    tool_sysinfo,
     tool_time,
 )
 
@@ -63,20 +69,97 @@ class TestFirstAgent(unittest.TestCase):
         self.assertIn(str(sub), found)
         self.assertIn("demo.txt", found)
         self.assertIn("SubDir/", found)
-        missing = tool_list_files("definitely_missing_folder_99999")
+        missing = tool_list_files(
+            "definitely_missing_folder_99999",
+            search_roots=[(Path(self.tmp_dir.name), 3)],
+        )
         self.assertIn("не найдена", missing)
 
-    def test_remember_and_recall_and_prompt(self) -> None:
+    def test_find_matches_ampersand_and_nested_game_folder(self) -> None:
+        game_dir = Path(self.tmp_dir.name) / "Steam" / "steamapps" / "common" / "Mount & Blade II Bannerlord"
+        (game_dir / "bin").mkdir(parents=True)
+        roots = [(Path(self.tmp_dir.name), 5)]
+
+        found = tool_find("Mount and Blade II Bannerlord", search_roots=roots)
+        self.assertIn("[папка]", found)
+        self.assertIn("Mount & Blade II Bannerlord", found)
+
+        listed = tool_list_files("Mount and Blade II Bannerlord", search_roots=roots)
+        self.assertIn("Mount & Blade II Bannerlord", listed)
+        self.assertIn("bin/", listed)
+
+    def test_read_file_reads_text_and_blocks_secrets_and_binaries(self) -> None:
+        base = Path(self.tmp_dir.name)
+        note = base / "note.txt"
+        note.write_text("Привет, мир!\nСтрока 2", encoding="utf-8")
+        res = tool_read_file(str(note))
+        self.assertIn("Привет, мир!", res)
+
+        env_file = base / ".env"
+        env_file.write_text("SECRET=123", encoding="utf-8")
+        self.assertIn("Отказ безопасности", tool_read_file(str(env_file)))
+
+        ssh_key = base / "id_ed25519"
+        ssh_key.write_text("PRIVATE KEY", encoding="utf-8")
+        self.assertIn("Отказ безопасности", tool_read_file(str(ssh_key)))
+
+        db_file = base / "clients.db"
+        db_file.write_bytes(b"SQLite format 3\x00")
+        self.assertIn("Отказ безопасности", tool_read_file(str(db_file)))
+
+        xlsx_file = base / "sales.xlsx"
+        xlsx_file.write_bytes(b"PK\x03\x04")
+        self.assertIn("Отказ безопасности", tool_read_file(str(xlsx_file)))
+
+        bin_file = base / "data.dat"
+        bin_file.write_bytes(b"\x00\x01\x02\x03")
+        self.assertIn("бинарный", tool_read_file(str(bin_file)))
+
+    def test_sysinfo_returns_cpu_ram_and_disks(self) -> None:
+        info = tool_sysinfo()
+        self.assertIn("ОС:", info)
+        self.assertIn("CPU:", info)
+        self.assertIn("Диск", info)
+        if os.name == "nt":
+            self.assertIn("RAM:", info)
+
+    def test_remember_recall_and_forget(self) -> None:
         self.assertEqual(tool_recall(), "Память пока пуста.")
         msg = tool_remember("Я изучаю ИИ на Python")
         self.assertIn("Запомнил (1)", msg)
+        tool_remember("Люблю крепкий кофе")
+        tool_remember("Живу в Череповце")
         self.assertIn("Я изучаю ИИ на Python", tool_recall())
         self.assertIn("Я изучаю ИИ на Python", build_system_prompt())
+
+        del_idx = tool_forget("2")
+        self.assertIn("Люблю крепкий кофе", del_idx)
+        self.assertEqual(len(agent.load_memory()), 2)
+
+        del_word = tool_forget("python")
+        self.assertIn("Я изучаю ИИ на Python", del_word)
+        self.assertEqual(agent.load_memory(), ["Живу в Череповце"])
+
+        bad_idx = tool_forget("99")
+        self.assertIn("нет", bad_idx)
 
     def test_remember_ignores_duplicate(self) -> None:
         tool_remember("Люблю кофе")
         tool_remember("Люблю кофе")
         self.assertEqual(agent.load_memory(), ["Люблю кофе"])
+
+    def test_open_folder_allows_dir_and_rejects_file(self) -> None:
+        folder = Path(self.tmp_dir.name) / "MyFolder"
+        folder.mkdir()
+        exe_file = folder / "game.exe"
+        exe_file.write_bytes(b"MZ")
+
+        self.assertIn("Отказ безопасности", tool_open_folder(str(exe_file)))
+
+        with patch.object(os, "startfile", create=True) as mock_start:
+            msg = tool_open_folder(str(folder))
+            mock_start.assert_called_once_with(str(folder))
+            self.assertIn("Открыл папку", msg)
 
     @patch("agent.urllib.request.urlopen")
     def test_agent_two_step_react_with_ollama(self, mock_urlopen: MagicMock) -> None:
@@ -90,6 +173,41 @@ class TestFirstAgent(unittest.TestCase):
         self.assertEqual(res["action"], "calc")
         self.assertEqual(res["observation"], "45.0")
         self.assertEqual(res["reply"], "Пятнадцать умножить на три будет 45.")
+        self.assertEqual(len(res["steps"]), 1)
+
+    @patch("agent.urllib.request.urlopen")
+    def test_agent_multistep_react_find_then_files(self, mock_urlopen: MagicMock) -> None:
+        demo_dir = Path(self.tmp_dir.name) / "DemoProj"
+        demo_dir.mkdir()
+        (demo_dir / "hello.py").write_text("print('hi')", encoding="utf-8")
+
+        mock_urlopen.side_effect = [
+            make_json_response("find", str(demo_dir)),
+            make_json_response("files", str(demo_dir)),
+            make_json_response("done", ""),
+            make_text_response(f"Папка {demo_dir} найдена, внутри лежит hello.py."),
+        ]
+        res = run_agent("найди папку DemoProj и покажи её файлы")
+        self.assertEqual(res["source"], "ollama")
+        self.assertEqual(len(res["steps"]), 2)
+        self.assertEqual(res["steps"][0]["action"], "find")
+        self.assertEqual(res["steps"][1]["action"], "files")
+        self.assertIn("hello.py", str(res["steps"][1]["observation"]))
+        self.assertIn("hello.py", str(res["reply"]))
+
+    @patch("agent.urllib.request.urlopen")
+    def test_agent_stops_on_duplicate_step(self, mock_urlopen: MagicMock) -> None:
+        demo_dir = Path(self.tmp_dir.name) / "LoopDir"
+        demo_dir.mkdir()
+        mock_urlopen.side_effect = [
+            make_json_response("find", str(demo_dir)),
+            make_json_response("find", str(demo_dir)),
+            make_text_response(f"Папка найдена по пути {demo_dir}."),
+        ]
+        res = run_agent("где папка LoopDir?")
+        self.assertEqual(len(res["steps"]), 1)
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertIn("LoopDir", str(res["reply"]))
 
     @patch("agent.urllib.request.urlopen")
     def test_agent_falls_back_if_second_llm_call_fails(self, mock_urlopen: MagicMock) -> None:

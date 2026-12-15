@@ -53,7 +53,15 @@
     aside { border-left: 1px solid var(--border); padding: 18px; background: rgba(21,18,38,0.6); overflow-y: auto; }
     aside h3 { margin: 0 0 12px; font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
     #memory-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
-    #memory-list li { background: #100d20; border: 1px solid var(--border); padding: 8px 10px; border-radius: 8px; font-size: 13px; }
+    #memory-list li {
+      background: #100d20; border: 1px solid var(--border); padding: 8px 10px; border-radius: 8px;
+      font-size: 13px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    }
+    .mem-del {
+      background: transparent; color: var(--muted); border: none; cursor: pointer;
+      font-size: 15px; line-height: 1; padding: 0 2px; flex-shrink: 0;
+    }
+    .mem-del:hover { color: #ff6b81; }
     @media (max-width: 780px) { main { grid-template-columns: 1fr; } aside { display: none; } }
   </style>
 </head>
@@ -66,8 +74,9 @@
     <section class="chat-col">
       <div id="messages"></div>
       <div class="chips">
-        <button class="chip" type="button">Сколько сейчас времени?</button>
-        <button class="chip" type="button">Какие файлы лежат в папке Games?</button>
+        <button class="chip" type="button">Найди папку Mount and Blade II Bannerlord</button>
+        <button class="chip" type="button">Сколько свободного места на дисках и RAM?</button>
+        <button class="chip" type="button">Прочитай файл README.md</button>
         <button class="chip" type="button">Посчитай (25 + 15) * 3</button>
         <button class="chip" type="button">Что ты помнишь обо мне?</button>
       </div>
@@ -104,6 +113,18 @@
       return box;
     }
 
+    async function deleteMemory(index) {
+      const res = await fetch("/api/memory/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ index }),
+      });
+      const data = await res.json();
+      if (res.ok && data.memory) {
+        renderMemory(data.memory);
+      }
+    }
+
     function renderMemory(items) {
       memoryEl.innerHTML = "";
       if (!items || items.length === 0) {
@@ -112,9 +133,18 @@
         memoryEl.appendChild(li);
         return;
       }
-      items.forEach((fact) => {
+      items.forEach((fact, idx) => {
         const li = document.createElement("li");
-        li.textContent = fact;
+        const span = document.createElement("span");
+        span.textContent = `${idx + 1}. ${fact}`;
+        const delBtn = document.createElement("button");
+        delBtn.className = "mem-del";
+        delBtn.type = "button";
+        delBtn.title = "Удалить факт из памяти";
+        delBtn.textContent = "×";
+        delBtn.addEventListener("click", () => deleteMemory(idx + 1));
+        li.appendChild(span);
+        li.appendChild(delBtn);
         memoryEl.appendChild(li);
       });
     }
@@ -141,7 +171,13 @@
         if (!res.ok) {
           addMsg("bot", "Ошибка: " + (data.error || res.status));
         } else {
-          const trace = `[${data.source}] ${data.thought} -> ${data.action} -> ${data.observation}`;
+          let trace = `[${data.source}] ${data.thought} -> ${data.action} -> ${data.observation}`;
+          if (Array.isArray(data.steps) && data.steps.length > 1) {
+            const stepLines = data.steps.map(
+              (s) => `Шаг ${s.step}: ${s.action}(${JSON.stringify(s.arg)}) -> ${s.observation}`
+            );
+            trace = `[${data.source}] ${data.thought}\n` + stepLines.join("\n");
+          }
           addMsg("bot", data.reply, trace);
           renderMemory(data.memory);
         }

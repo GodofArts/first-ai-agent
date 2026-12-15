@@ -43,6 +43,27 @@ class AgentHandler(BaseHTTPRequestHandler):
                 CHAT_HISTORY.clear()
             self.send_json({"ok": True})
             return
+        if self.path == "/api/memory/delete":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                data = json.loads(raw) if raw else {}
+            except (ValueError, json.JSONDecodeError):
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            target = ""
+            if "index" in data and str(data["index"]).strip():
+                target = str(data["index"]).strip()
+            elif "query" in data and str(data["query"]).strip():
+                target = str(data["query"]).strip()
+            if not target:
+                self.send_json({"error": "Укажите index или query для удаления"}, status=400)
+                return
+            with CHAT_LOCK:
+                message = agent.tool_forget(target)
+                memory = agent.load_memory()
+            self.send_json({"ok": True, "message": message, "memory": memory})
+            return
         if self.path != "/api/chat":
             self.send_json({"error": "Маршрут не найден"}, status=404)
             return
