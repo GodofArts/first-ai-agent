@@ -8,3 +8,6 @@ sort_undo.json
 pc_history.json
 reg_backups/
 apps_cleanup_history.json
+*.db
+*.db-wal
+*.db-shm

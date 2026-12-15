@@ -1,0 +1,651 @@
+import datetime
+import json
+import re
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+import pc_diag
+import tools
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DB_FILE = BASE_DIR / "agent_memory.db"
+LEGACY_JSON_FILE = BASE_DIR / "memory.json"
+
+CATEGORIES = ("Профиль", "Ноутбук", "Проекты", "Заметки")
+DEFAULT_CATEGORY = "Заметки"
+DEFAULT_SESSION_TITLE = "Новый чат"
+
+_PROFILE_HINTS = ("зовут", "имя", "живу", "город", "люблю", "учусь", "сава", "godofarts", "череповец")
+_LAPTOP_HINTS = ("ноутбук", "rtx", "gpu", "vram", "ram", "озу", "диск", "windows", "процессор", "cpu", "папка", "c:\\")
+_PROJECT_HINTS = ("проект", "орешек", "github", "git", "репозитор", "crm", "агент", "python", "sql", "би ", "дашборд")
+
+
+def _now_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def normalize_category(category: str | None) -> str:
+    if not category:
+        return DEFAULT_CATEGORY
+    cleaned = category.strip().lower()
+    for cat in CATEGORIES:
+        if cleaned == cat.lower():
+            return cat
+    return DEFAULT_CATEGORY
+
+
+def infer_category(text: str) -> str:
+    low = text.lower()
+    if any(h in low for h in _LAPTOP_HINTS):
+        return "Ноутбук"
+    if any(h in low for h in _PROJECT_HINTS):
+        return "Проекты"
+    if any(h in low for h in _PROFILE_HINTS):
+        return "Профиль"
+    return DEFAULT_CATEGORY
+
+
+def resolve_db_and_legacy(memory_file: Path | None = None) -> tuple[Path, Path | None]:
+    if memory_file is None:
+        return DEFAULT_DB_FILE, LEGACY_JSON_FILE
+    try:
+        is_default = memory_file.resolve() == LEGACY_JSON_FILE.resolve()
+    except OSError:
+        is_default = str(memory_file) == str(LEGACY_JSON_FILE)
+    if is_default:
+        return DEFAULT_DB_FILE, LEGACY_JSON_FILE
+    return memory_file.with_suffix(".db"), memory_file
+
+
+@contextmanager
+def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_JSON_FILE) -> None:
+    with _connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL DEFAULT 'Заметки',
+                content TEXT NOT NULL UNIQUE,
+                source TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'web',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                trace TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                message_id UNINDEXED,
+                session_id UNINDEXED,
+                content,
+                tokenize='unicode61'
+            );
+            """
+        )
+
+        # Однократная автоматическая миграция старого memory.json
+        row = conn.execute("SELECT value FROM meta WHERE key = 'legacy_json_migrated'").fetchone()
+        if row is None and legacy_json is not None and legacy_json.exists():
+            now = _now_str()
+            try:
+                raw = json.loads(legacy_json.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    for item in raw:
+                        text = str(item).strip()
+                        if not text:
+                            continue
+                        cat = infer_category(text)
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO facts (category, content, source, created_at, updated_at)
+                            VALUES (?, ?, 'migrated', ?, ?)
+                            """,
+                            (cat, text, now, now),
+                        )
+            except (OSError, json.JSONDecodeError):
+                pass
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_json_migrated', '1')"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Факты долговременной памяти
+# ---------------------------------------------------------------------------
+
+
+def list_facts(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_JSON_FILE) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, category, content, source, created_at, updated_at FROM facts ORDER BY id ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_fact_texts(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_JSON_FILE) -> list[str]:
+    return [str(f["content"]) for f in list_facts(db_path, legacy_json)]
+
+
+def add_fact(
+    content: str,
+    *,
+    category: str | None = None,
+    source: str = "user",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[dict[str, object] | None, bool, int]:
+    clean = content.strip()
+    if not clean:
+        return None, False, len(list_facts(db_path, legacy_json))
+
+    init_db(db_path, legacy_json)
+    cat = normalize_category(category) if category else infer_category(clean)
+    now = _now_str()
+
+    with _connect(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id, category, content, source, created_at, updated_at FROM facts WHERE content = ?",
+            (clean,),
+        ).fetchone()
+        if existing is not None:
+            total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
+            return dict(existing), False, total
+
+        cur = conn.execute(
+            """
+            INSERT INTO facts (category, content, source, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (cat, clean, source, now, now),
+        )
+        new_id = int(cur.lastrowid)
+        row = conn.execute(
+            "SELECT id, category, content, source, created_at, updated_at FROM facts WHERE id = ?",
+            (new_id,),
+        ).fetchone()
+        total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
+    return dict(row), True, total
+
+
+def replace_all_facts(
+    items: list[str],
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> None:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        conn.execute("DELETE FROM facts")
+        for item in items:
+            clean = str(item).strip()
+            if not clean:
+                continue
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO facts (category, content, source, created_at, updated_at)
+                VALUES (?, ?, 'user', ?, ?)
+                """,
+                (infer_category(clean), clean, now, now),
+            )
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_json_migrated', '1')")
+
+
+def delete_fact_by_id(
+    fact_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[bool, dict[str, object] | None, int]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, category, content, source, created_at, updated_at FROM facts WHERE id = ?",
+            (fact_id,),
+        ).fetchone()
+        if row is None:
+            total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
+            return False, None, total
+        conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+        total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
+    return True, dict(row), total
+
+
+def delete_fact_by_target(
+    target: str,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> str:
+    clean = target.strip().strip('"\' ')
+    if not clean:
+        return "Укажите номер факта (например 1) или ключевое слово, чтобы удалить из памяти."
+    facts = list_facts(db_path, legacy_json)
+    if not facts:
+        return "Память уже пуста."
+
+    num_candidate = clean.lstrip("#№ ").strip()
+    if num_candidate.isdigit():
+        idx = int(num_candidate)
+        if 1 <= idx <= len(facts):
+            fact = facts[idx - 1]
+            _, _, rem = delete_fact_by_id(int(fact["id"]), db_path=db_path, legacy_json=legacy_json)
+            return f"Удалил из памяти (#{idx}): {fact['content']}. Осталось фактов: {rem}."
+        return f"Факта с номером {idx} нет. Сейчас в памяти записей: {len(facts)}."
+
+    lowered = clean.casefold()
+    matches = [(i, f) for i, f in enumerate(facts, start=1) if lowered in str(f["content"]).casefold()]
+    if not matches:
+        return f"Не нашёл в памяти запись по запросу '{clean}'."
+    if len(matches) > 1:
+        listed = "; ".join(f"{i}. {f['content']}" for i, f in matches[:5])
+        return f"Найдено несколько совпадений ({len(matches)}): {listed}. Уточните номер факта."
+
+    idx, fact = matches[0]
+    _, _, rem = delete_fact_by_id(int(fact["id"]), db_path=db_path, legacy_json=legacy_json)
+    return f"Удалил из памяти (#{idx}): {fact['content']}. Осталось фактов: {rem}."
+
+
+def refresh_laptop_profile(
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+    metrics: dict[str, object] | None = None,
+    gpu_info: dict[str, object] | None = None,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    sys_m = metrics if metrics is not None else tools.get_system_metrics_dict()
+    gpu = gpu_info if gpu_info is not None else pc_diag.get_gpu_info()
+
+    os_name = str(sys_m.get("os", "Windows"))
+    cores = sys_m.get("cpu_cores", 0)
+    ram = sys_m.get("ram") if isinstance(sys_m.get("ram"), dict) else {}
+    ram_total = ram.get("total_gb")
+    disks = sys_m.get("disks") if isinstance(sys_m.get("disks"), list) else []
+
+    hw_parts = [f"ОС: {os_name}", f"CPU: {cores} логич. ядер"]
+    if ram_total:
+        hw_parts.append(f"RAM: {ram_total} ГБ")
+    if isinstance(gpu, dict) and gpu.get("name"):
+        hw_parts.append(f"GPU: {gpu['name']} ({gpu.get('vram_total_mb', 0)} МБ VRAM)")
+
+    profile_lines = ["Паспорт ноутбука — " + " | ".join(hw_parts)]
+    if disks:
+        disk_desc = ", ".join(
+            f"{d['drive']} ({d['free_gb']}/{d['total_gb']} ГБ свободно)"
+            for d in disks
+            if isinstance(d, dict) and "drive" in d
+        )
+        if disk_desc:
+            profile_lines.append(f"Диски ноутбука: {disk_desc}")
+    profile_lines.append(f"Рабочая папка проектов: {tools.WORKSPACE_DIR}")
+
+    now = _now_str()
+    with _connect(db_path) as conn:
+        conn.execute("DELETE FROM facts WHERE source = 'laptop_profile'")
+        for line in profile_lines:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO facts (category, content, source, created_at, updated_at)
+                VALUES ('Ноутбук', ?, 'laptop_profile', ?, ?)
+                """,
+                (line, now, now),
+            )
+
+    facts = list_facts(db_path, legacy_json)
+    return {
+        "ok": True,
+        "message": f"Паспорт ноутбука обновлён ({len(profile_lines)} записей в категории «Ноутбук»).",
+        "profile_lines": profile_lines,
+        "facts": facts,
+        "memory": [str(f["content"]) for f in facts],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Сохранённые чат-сессии и сообщения
+# ---------------------------------------------------------------------------
+
+
+def _make_session_title(first_message: str) -> str:
+    cleaned = re.sub(r"\s+", " ", first_message).strip()
+    if not cleaned:
+        return DEFAULT_SESSION_TITLE
+    return cleaned if len(cleaned) <= 48 else cleaned[:45].rstrip() + "..."
+
+
+def create_session(
+    title: str = DEFAULT_SESSION_TITLE,
+    *,
+    source: str = "web",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    clean_title = (title or DEFAULT_SESSION_TITLE).strip() or DEFAULT_SESSION_TITLE
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO sessions (title, source, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (clean_title, source, now, now),
+        )
+        sid = int(cur.lastrowid)
+        row = conn.execute(
+            "SELECT id, title, source, created_at, updated_at FROM sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
+    res = dict(row)
+    res["message_count"] = 0
+    return res
+
+
+def get_session(
+    session_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object] | None:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT s.id, s.title, s.source, s.created_at, s.updated_at,
+                   COUNT(m.id) AS message_count
+            FROM sessions s
+            LEFT JOIN messages m ON m.session_id = s.id
+            WHERE s.id = ?
+            GROUP BY s.id
+            """,
+            (session_id,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def list_sessions(
+    *,
+    limit: int = 50,
+    query: str = "",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    q = (query or "").strip().casefold()
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT s.id, s.title, s.source, s.created_at, s.updated_at,
+                   COUNT(m.id) AS message_count
+            FROM sessions s
+            LEFT JOIN messages m ON m.session_id = s.id
+            GROUP BY s.id
+            ORDER BY s.updated_at DESC, s.id DESC
+            LIMIT ?
+            """,
+            (limit if not q else max(limit * 4, 200),),
+        ).fetchall()
+        sessions = [dict(r) for r in rows]
+        if not q:
+            return sessions[:limit]
+
+        # Ищем по заголовкам и по текстам сообщений (регистронезависимо для кириллицы)
+        matched_ids: set[int] = set()
+        for s in sessions:
+            if q in str(s["title"]).casefold():
+                matched_ids.add(int(s["id"]))
+        msg_rows = conn.execute("SELECT session_id, content FROM messages").fetchall()
+        for mr in msg_rows:
+            if q in str(mr["content"]).casefold():
+                matched_ids.add(int(mr["session_id"]))
+        return [s for s in sessions if int(s["id"]) in matched_ids][:limit]
+
+
+def get_session_messages(
+    session_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, session_id, role, content, trace, created_at
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY id ASC
+            """,
+            (session_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_recent_llm_history(
+    session_id: int,
+    *,
+    limit: int = 6,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, str]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT role, content
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (session_id, limit),
+        ).fetchall()
+    return [{"role": str(r["role"]), "content": str(r["content"])} for r in reversed(rows)]
+
+
+def append_turn(
+    session_id: int,
+    user_text: str,
+    reply: str,
+    *,
+    trace: str = "",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        sess = conn.execute("SELECT id, title FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if sess is None:
+            raise ValueError(f"Сессия #{session_id} не найдена")
+
+        cur1 = conn.execute(
+            "INSERT INTO messages (session_id, role, content, trace, created_at) VALUES (?, 'user', ?, '', ?)",
+            (session_id, user_text, now),
+        )
+        m1_id = int(cur1.lastrowid)
+        conn.execute(
+            "INSERT INTO messages_fts (message_id, session_id, content) VALUES (?, ?, ?)",
+            (m1_id, session_id, user_text),
+        )
+
+        cur2 = conn.execute(
+            "INSERT INTO messages (session_id, role, content, trace, created_at) VALUES (?, 'assistant', ?, ?, ?)",
+            (session_id, reply, trace, now),
+        )
+        m2_id = int(cur2.lastrowid)
+        conn.execute(
+            "INSERT INTO messages_fts (message_id, session_id, content) VALUES (?, ?, ?)",
+            (m2_id, session_id, reply),
+        )
+
+        new_title = str(sess["title"])
+        if new_title == DEFAULT_SESSION_TITLE:
+            new_title = _make_session_title(user_text)
+        conn.execute(
+            "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+            (new_title, now, session_id),
+        )
+    return {"session_id": session_id, "title": new_title, "updated_at": now}
+
+
+def delete_session(
+    session_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> bool:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            return False
+        conn.execute("DELETE FROM messages_fts WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Поиск по прошлым чатам и фактам (FTS5 + кириллический casefold)
+# ---------------------------------------------------------------------------
+
+
+def _build_fts_query(query: str) -> str:
+    tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", query)
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{tok}"*' for tok in tokens[:6])
+
+
+def search_history(
+    query: str,
+    *,
+    limit: int = 10,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    clean = (query or "").strip()
+    if not clean:
+        return {"query": "", "facts": [], "messages": []}
+
+    init_db(db_path, legacy_json)
+    q_low = clean.casefold()
+    q_tokens = [tok.casefold() for tok in re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", clean)]
+
+    matched_facts: list[dict[str, object]] = []
+    for fact in list_facts(db_path, legacy_json):
+        text_low = str(fact["content"]).casefold()
+        if q_low in text_low or (q_tokens and all(t in text_low for t in q_tokens)):
+            matched_facts.append(fact)
+
+    matched_messages: list[dict[str, object]] = []
+    seen_msg_ids: set[int] = set()
+
+    with _connect(db_path) as conn:
+        fts_expr = _build_fts_query(clean)
+        if fts_expr:
+            try:
+                fts_rows = conn.execute(
+                    """
+                    SELECT m.id, m.session_id, s.title AS session_title, m.role, m.content, m.created_at
+                    FROM messages_fts f
+                    JOIN messages m ON m.id = f.message_id
+                    JOIN sessions s ON s.id = m.session_id
+                    WHERE messages_fts MATCH ?
+                    ORDER BY m.id DESC
+                    LIMIT ?
+                    """,
+                    (fts_expr, limit),
+                ).fetchall()
+                for r in fts_rows:
+                    mid = int(r["id"])
+                    if mid not in seen_msg_ids:
+                        seen_msg_ids.add(mid)
+                        matched_messages.append(dict(r))
+            except sqlite3.OperationalError:
+                pass
+
+        if len(matched_messages) < limit:
+            all_rows = conn.execute(
+                """
+                SELECT m.id, m.session_id, s.title AS session_title, m.role, m.content, m.created_at
+                FROM messages m
+                JOIN sessions s ON s.id = m.session_id
+                ORDER BY m.id DESC
+                LIMIT 500
+                """
+            ).fetchall()
+            for r in all_rows:
+                if len(matched_messages) >= limit:
+                    break
+                mid = int(r["id"])
+                if mid in seen_msg_ids:
+                    continue
+                text_low = str(r["content"]).casefold()
+                if q_low in text_low or (q_tokens and all(t in text_low for t in q_tokens)):
+                    seen_msg_ids.add(mid)
+                    matched_messages.append(dict(r))
+
+    return {
+        "query": clean,
+        "facts": matched_facts[:limit],
+        "messages": matched_messages[:limit],
+    }
+
+
+def format_search_history_text(result: dict[str, object]) -> str:
+    query = str(result.get("query", ""))
+    if not query:
+        return "Укажите ключевое слово для поиска по истории чатов и памяти."
+    facts = result.get("facts") if isinstance(result.get("facts"), list) else []
+    messages = result.get("messages") if isinstance(result.get("messages"), list) else []
+    if not facts and not messages:
+        return f"По запросу '{query}' в долговременной памяти и прошлых чатах совпадений не найдено."
+
+    lines = [f"Поиск по истории и памяти ('{query}'):"]
+    if facts:
+        lines.append(f"\nФакты из памяти ({len(facts)}):")
+        for f in facts[:6]:
+            lines.append(f"  * [{f['category']}] {f['content']}")
+    if messages:
+        lines.append(f"\nФрагменты из прошлых чатов ({len(messages)}):")
+        for m in messages[:8]:
+            role_ru = "Вы" if m["role"] == "user" else "Агент"
+            snippet = re.sub(r"\s+", " ", str(m["content"])).strip()
+            if len(snippet) > 180:
+                snippet = snippet[:177] + "..."
+            lines.append(f"  * [{m['created_at']} · {m['session_title']}] {role_ru}: {snippet}")
+    return "\n".join(lines)
