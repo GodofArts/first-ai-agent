@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 .env
 memory.json
+sort_plan.json
+sort_undo.json
+pc_history.json

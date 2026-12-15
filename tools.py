@@ -686,21 +686,23 @@ def _get_windows_cpu_percent(sample_sec: float = 0.15) -> float | None:
     return round(min(busy, 100.0), 1)
 
 
-def tool_sysinfo(_: str = "") -> str:
-    lines: list[str] = []
+def get_system_metrics_dict() -> dict[str, object]:
     os_name = f"{platform.system()} {platform.release()}"
     cores = os.cpu_count() or 0
     cpu_pct = _get_windows_cpu_percent()
-    cpu_text = f"{cores} логич. ядер, загрузка ~{cpu_pct:.1f}%" if cpu_pct is not None else f"{cores} логич. ядер"
-    lines.append(f"ОС: {os_name}")
-    lines.append(f"CPU: {cpu_text}")
 
+    ram_data: dict[str, float] | None = None
     ram = _get_windows_ram_gb()
     if ram is not None:
         total, used, avail, pct = ram
-        lines.append(f"RAM: занято {used:.1f} / {total:.1f} ГБ ({pct:.0f}%), свободно {avail:.1f} ГБ")
+        ram_data = {
+            "total_gb": round(total, 1),
+            "used_gb": round(used, 1),
+            "avail_gb": round(avail, 1),
+            "percent": round(pct, 1),
+        }
 
-    disk_lines: list[str] = []
+    disks: list[dict[str, object]] = []
     gb = 1024 ** 3
     for drive in get_available_drives():
         try:
@@ -710,8 +712,45 @@ def tool_sysinfo(_: str = "") -> str:
         total_gb = usage.total / gb
         free_gb = usage.free / gb
         used_pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
-        disk_lines.append(f"Диск {drive}: свободно {free_gb:.1f} из {total_gb:.1f} ГБ (занято {used_pct:.0f}%)")
+        disks.append(
+            {
+                "drive": str(drive),
+                "total_gb": round(total_gb, 1),
+                "free_gb": round(free_gb, 1),
+                "used_percent": round(used_pct, 1),
+            }
+        )
 
-    if disk_lines:
-        lines.extend(disk_lines)
+    return {
+        "os": os_name,
+        "cpu_cores": cores,
+        "cpu_percent": cpu_pct,
+        "ram": ram_data,
+        "disks": disks,
+    }
+
+
+def tool_sysinfo(_: str = "") -> str:
+    metrics = get_system_metrics_dict()
+    lines: list[str] = []
+    cpu_pct = metrics["cpu_percent"]
+    cores = metrics["cpu_cores"]
+    cpu_text = f"{cores} логич. ядер, загрузка ~{cpu_pct:.1f}%" if isinstance(cpu_pct, (int, float)) else f"{cores} логич. ядер"
+    lines.append(f"ОС: {metrics['os']}")
+    lines.append(f"CPU: {cpu_text}")
+
+    ram = metrics["ram"]
+    if isinstance(ram, dict):
+        lines.append(
+            f"RAM: занято {ram['used_gb']:.1f} / {ram['total_gb']:.1f} ГБ "
+            f"({ram['percent']:.0f}%), свободно {ram['avail_gb']:.1f} ГБ"
+        )
+
+    disks = metrics["disks"]
+    if isinstance(disks, list):
+        for d in disks:
+            lines.append(
+                f"Диск {d['drive']}: свободно {d['free_gb']:.1f} из {d['total_gb']:.1f} ГБ "
+                f"(занято {d['used_percent']:.0f}%)"
+            )
     return "\n".join(lines)

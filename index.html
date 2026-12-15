@@ -3,14 +3,18 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Qwen Agent</title>
+  <title>Qwen Agent v2.1 — ПК-помощник</title>
   <style>
     :root {
       --bg: #0c0a18;
       --panel: #151226;
+      --panel-2: #110e20;
       --border: #2a2448;
       --accent: #9b6dff;
       --accent-2: #6b46ff;
+      --ok: #2ecc71;
+      --warn: #f5a623;
+      --danger: #ff6b81;
       --text: #f3f1ff;
       --muted: #9a93b8;
     }
@@ -21,12 +25,26 @@
       color: var(--text); height: 100vh; display: flex; flex-direction: column;
     }
     header {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 14px 22px; border-bottom: 1px solid var(--border); background: rgba(21,18,38,0.9);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 22px; border-bottom: 1px solid var(--border); background: rgba(21,18,38,0.92);
+      flex-wrap: wrap;
     }
     .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
     .badge { font-size: 12px; color: var(--accent); border: 1px solid var(--border); padding: 3px 9px; border-radius: 999px; }
-    main { flex: 1; display: grid; grid-template-columns: 1fr 280px; min-height: 0; }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn {
+      background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 10px; padding: 7px 14px; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active {
+      background: linear-gradient(135deg, var(--accent-2), var(--accent));
+      color: #fff; border-color: transparent;
+    }
+    .tab-view { flex: 1; min-height: 0; display: none; }
+    .tab-view.active { display: flex; }
+
+    /* Вкладка Чат */
+    #tab-chat.active { display: grid; grid-template-columns: 1fr 290px; }
     .chat-col { display: flex; flex-direction: column; min-height: 0; }
     #messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
     .msg { max-width: 78%; padding: 12px 15px; border-radius: 14px; line-height: 1.5; white-space: pre-wrap; }
@@ -39,19 +57,27 @@
       border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer;
     }
     .chip:hover, .btn-sec:hover { border-color: var(--accent); }
-    form { display: flex; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); background: rgba(21,18,38,0.85); }
-    input {
-      flex: 1; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border);
-      background: #0e0b1c; color: var(--text); font-size: 15px; outline: none;
-    }
-    input:focus { border-color: var(--accent); }
-    button[type="submit"] {
-      padding: 0 20px; border-radius: 10px; border: none; cursor: pointer; font-weight: 600;
+    .btn-primary {
+      padding: 9px 16px; border-radius: 10px; border: none; cursor: pointer; font-weight: 600; font-size: 14px;
       background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: #fff;
     }
-    button:disabled { opacity: 0.55; cursor: wait; }
+    .btn-ok {
+      padding: 9px 16px; border-radius: 10px; border: none; cursor: pointer; font-weight: 600; font-size: 14px;
+      background: #1f8b4c; color: #fff;
+    }
+    .btn-warn {
+      padding: 9px 16px; border-radius: 10px; border: 1px solid var(--warn); cursor: pointer; font-weight: 600; font-size: 14px;
+      background: rgba(245,166,35,0.14); color: #ffd07b;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    form.chat-form { display: flex; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); background: rgba(21,18,38,0.85); }
+    input[type="text"] {
+      flex: 1; padding: 11px 14px; border-radius: 10px; border: 1px solid var(--border);
+      background: #0e0b1c; color: var(--text); font-size: 14px; outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
     aside { border-left: 1px solid var(--border); padding: 18px; background: rgba(21,18,38,0.6); overflow-y: auto; }
-    aside h3 { margin: 0 0 12px; font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    aside h3 { margin: 0 0 12px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
     #memory-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
     #memory-list li {
       background: #100d20; border: 1px solid var(--border); padding: 8px 10px; border-radius: 8px;
@@ -61,28 +87,84 @@
       background: transparent; color: var(--muted); border: none; cursor: pointer;
       font-size: 15px; line-height: 1; padding: 0 2px; flex-shrink: 0;
     }
-    .mem-del:hover { color: #ff6b81; }
-    @media (max-width: 780px) { main { grid-template-columns: 1fr; } aside { display: none; } }
+    .mem-del:hover { color: var(--danger); }
+
+    /* Вкладка ПК и сортировка */
+    #tab-pc { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .card-head h2 { margin: 0; font-size: 17px; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 14px;
+    }
+    .kpi {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px;
+    }
+    .kpi .k-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .kpi .k-val { font-size: 15px; font-weight: 700; }
+    .kpi .k-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+    .alert-item {
+      padding: 8px 12px; border-radius: 8px; font-size: 13px;
+      background: rgba(245,166,35,0.12); border: 1px solid rgba(245,166,35,0.45); color: #ffd588;
+    }
+    .alert-ok {
+      padding: 8px 12px; border-radius: 8px; font-size: 13px;
+      background: rgba(46,204,113,0.12); border: 1px solid rgba(46,204,113,0.45); color: #9cf2bf;
+    }
+    .alert-err {
+      padding: 8px 12px; border-radius: 8px; font-size: 13px;
+      background: rgba(255,107,129,0.14); border: 1px solid rgba(255,107,129,0.5); color: #ffb3be;
+    }
+    .advice-box {
+      background: #100d22; border: 1px solid var(--accent-2); border-radius: 10px;
+      padding: 12px 14px; margin-bottom: 14px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.5;
+      display: none;
+    }
+    .tables-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .table-wrap { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow-x: auto; }
+    .table-wrap h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(42,36,72,0.7); }
+    th { color: var(--muted); font-weight: 600; }
+    .sort-controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+    .muted-note { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+    @media (max-width: 900px) {
+      #tab-chat.active { grid-template-columns: 1fr; }
+      aside { display: none; }
+      .tables-grid { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">✦ Qwen Agent <span class="badge" id="model-badge">qwen3.5:4b</span></div>
+    <div class="tabs">
+      <button class="tab-btn active" id="btn-tab-chat" type="button">Чат</button>
+      <button class="tab-btn" id="btn-tab-pc" type="button">ПК и сортировка</button>
+    </div>
     <button class="btn-sec" id="clear-btn" type="button">Новый чат</button>
   </header>
-  <main>
+
+  <main class="tab-view active" id="tab-chat">
     <section class="chat-col">
       <div id="messages"></div>
       <div class="chips">
+        <button class="chip" type="button">Проверь производительность ПК и процессы</button>
         <button class="chip" type="button">Найди папку Mount and Blade II Bannerlord</button>
-        <button class="chip" type="button">Сколько свободного места на дисках и RAM?</button>
         <button class="chip" type="button">Прочитай файл README.md</button>
         <button class="chip" type="button">Посчитай (25 + 15) * 3</button>
         <button class="chip" type="button">Что ты помнишь обо мне?</button>
       </div>
-      <form id="chat-form">
+      <form class="chat-form" id="chat-form">
         <input id="prompt" type="text" placeholder="Напишите сообщение агенту..." autocomplete="off" required />
-        <button id="send-btn" type="submit">Отправить</button>
+        <button class="btn-primary" id="send-btn" type="submit">Отправить</button>
       </form>
     </section>
     <aside>
@@ -90,6 +172,67 @@
       <ul id="memory-list"><li>Загрузка...</li></ul>
     </aside>
   </main>
+
+  <section class="tab-view" id="tab-pc">
+    <div class="card">
+      <div class="card-head">
+        <h2>Диагностика производительности ноутбука (Read-Only)</h2>
+        <div class="btn-row">
+          <button class="btn-sec" id="refresh-diag-btn" type="button">Обновить диагностику</button>
+          <button class="btn-primary" id="advice-btn" type="button">Получить советы ИИ</button>
+        </div>
+      </div>
+      <div class="kpi-grid" id="kpi-grid"></div>
+      <div class="alerts" id="diag-alerts"></div>
+      <div class="advice-box" id="advice-box"></div>
+      <div class="tables-grid">
+        <div class="table-wrap">
+          <h3>Топ-10 процессов (RAM / CPU)</h3>
+          <table>
+            <thead><tr><th>Процесс</th><th>Шт.</th><th>RAM (МБ)</th><th>CPU (сек)</th></tr></thead>
+            <tbody id="proc-tbody"><tr><td colspan="4">Нажмите «Обновить диагностику»</td></tr></tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <h3>Автозагрузка Windows</h3>
+          <table>
+            <thead><tr><th>Имя</th><th>Источник</th></tr></thead>
+            <tbody id="startup-tbody"><tr><td colspan="2">Нажмите «Обновить диагностику»</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Безопасный сортировщик файлов (План → Подтверждение → Откат)</h2>
+      </div>
+      <div class="sort-controls">
+        <input id="sort-folder-input" type="text" placeholder="Введите папку (например Downloads, Desktop или C:\TempTest)..." value="Downloads" />
+        <button class="btn-primary" id="sort-plan-btn" type="button">1. Показать план (без переноса)</button>
+        <button class="btn-ok" id="sort-apply-btn" type="button" disabled>2. Применить план</button>
+        <button class="btn-warn" id="sort-undo-btn" type="button" disabled>Откатить сортировку (Undo)</button>
+      </div>
+      <div class="btn-row" style="margin-bottom: 12px;">
+        <button class="chip sort-quick" type="button" data-folder="Downloads">Downloads</button>
+        <button class="chip sort-quick" type="button" data-folder="Desktop">Desktop</button>
+        <button class="chip sort-quick" type="button" data-folder="Documents">Documents</button>
+      </div>
+      <div id="sort-status-box"></div>
+      <div class="table-wrap" id="sort-plan-wrap" style="display: none; margin-top: 10px;">
+        <h3 id="sort-plan-title">Предпросмотр плана сортировки</h3>
+        <table>
+          <thead><tr><th>Категория</th><th>Файлов</th><th>Примеры файлов</th></tr></thead>
+          <tbody id="sort-plan-tbody"></tbody>
+        </table>
+      </div>
+      <div class="muted-note" id="undo-info"></div>
+      <div class="muted-note">
+        Защита: сортируются только файлы верхнего уровня. Ярлыки (.lnk), подпапки и защищённые зоны (Windows, Program Files, MSI, AMD, C:\dev\Antigravity, .git, .ssh, AppData, project_clients) никогда не трогаются.
+      </div>
+    </div>
+  </section>
+
   <script>
     const messagesEl = document.getElementById("messages");
     const memoryEl = document.getElementById("memory-list");
@@ -97,6 +240,46 @@
     const form = document.getElementById("chat-form");
     const input = document.getElementById("prompt");
     const sendBtn = document.getElementById("send-btn");
+
+    const btnTabChat = document.getElementById("btn-tab-chat");
+    const btnTabPc = document.getElementById("btn-tab-pc");
+    const tabChat = document.getElementById("tab-chat");
+    const tabPc = document.getElementById("tab-pc");
+
+    const kpiGrid = document.getElementById("kpi-grid");
+    const diagAlerts = document.getElementById("diag-alerts");
+    const adviceBox = document.getElementById("advice-box");
+    const procTbody = document.getElementById("proc-tbody");
+    const startupTbody = document.getElementById("startup-tbody");
+    const refreshDiagBtn = document.getElementById("refresh-diag-btn");
+    const adviceBtn = document.getElementById("advice-btn");
+
+    const sortInput = document.getElementById("sort-folder-input");
+    const sortPlanBtn = document.getElementById("sort-plan-btn");
+    const sortApplyBtn = document.getElementById("sort-apply-btn");
+    const sortUndoBtn = document.getElementById("sort-undo-btn");
+    const sortStatusBox = document.getElementById("sort-status-box");
+    const sortPlanWrap = document.getElementById("sort-plan-wrap");
+    const sortPlanTitle = document.getElementById("sort-plan-title");
+    const sortPlanTbody = document.getElementById("sort-plan-tbody");
+    const undoInfo = document.getElementById("undo-info");
+
+    let lastSnapshot = null;
+    let pcLoadedOnce = false;
+
+    function switchTab(name) {
+      const isChat = name === "chat";
+      btnTabChat.classList.toggle("active", isChat);
+      btnTabPc.classList.toggle("active", !isChat);
+      tabChat.classList.toggle("active", isChat);
+      tabPc.classList.toggle("active", !isChat);
+      if (!isChat && !pcLoadedOnce) {
+        pcLoadedOnce = true;
+        loadDiagnostics();
+      }
+    }
+    btnTabChat.addEventListener("click", () => switchTab("chat"));
+    btnTabPc.addEventListener("click", () => switchTab("pc"));
 
     function addMsg(role, text, trace = "") {
       const box = document.createElement("div");
@@ -120,9 +303,7 @@
         body: JSON.stringify({ index }),
       });
       const data = await res.json();
-      if (res.ok && data.memory) {
-        renderMemory(data.memory);
-      }
+      if (res.ok && data.memory) renderMemory(data.memory);
     }
 
     function renderMemory(items) {
@@ -198,7 +379,7 @@
       sendText(text);
     });
 
-    document.querySelectorAll(".chip").forEach((btn) => {
+    document.querySelectorAll("#tab-chat .chip").forEach((btn) => {
       btn.addEventListener("click", () => sendText(btn.textContent));
     });
 
@@ -208,7 +389,291 @@
       addMsg("bot", "Чат очищен. Долговременная память сохранена.");
     });
 
-    addMsg("bot", "Привет! Я ваш локальный Qwen Agent. Выберите подсказку ниже или задайте любой вопрос.");
+    /* ----- Вкладка «ПК и сортировка» ----- */
+    function makeKpi(label, val, sub = "") {
+      const div = document.createElement("div");
+      div.className = "kpi";
+      const l = document.createElement("div");
+      l.className = "k-label";
+      l.textContent = label;
+      const v = document.createElement("div");
+      v.className = "k-val";
+      v.textContent = val;
+      div.appendChild(l);
+      div.appendChild(v);
+      if (sub) {
+        const s = document.createElement("div");
+        s.className = "k-sub";
+        s.textContent = sub;
+        div.appendChild(s);
+      }
+      return div;
+    }
+
+    function renderDiagnostics(snap) {
+      lastSnapshot = snap;
+      kpiGrid.innerHTML = "";
+      const sys = snap.sysinfo || {};
+      const cpuVal = sys.cpu_percent !== null && sys.cpu_percent !== undefined ? `${sys.cpu_percent}%` : "н/д";
+      kpiGrid.appendChild(makeKpi("CPU", cpuVal, `${sys.cpu_cores || 0} логич. ядер · ${sys.os || ""}`));
+
+      if (sys.ram) {
+        let ramSub = `свободно ${sys.ram.avail_gb} из ${sys.ram.total_gb} ГБ`;
+        if (snap.delta && snap.delta.ram_delta_pct !== undefined) {
+          const d = snap.delta.ram_delta_pct;
+          ramSub += ` (${d >= 0 ? "+" : ""}${d}% к прошлому замеру)`;
+        }
+        kpiGrid.appendChild(makeKpi("RAM", `${sys.ram.used_gb} ГБ (${sys.ram.percent}%)`, ramSub));
+      }
+
+      if (snap.gpu) {
+        kpiGrid.appendChild(
+          makeKpi(
+            "GPU / VRAM",
+            `${snap.gpu.vram_used_mb} / ${snap.gpu.vram_total_mb} МБ`,
+            `${snap.gpu.name} · ${snap.gpu.temp_c} °C · GPU ${snap.gpu.util_percent}%`
+          )
+        );
+      } else {
+        kpiGrid.appendChild(makeKpi("GPU / VRAM", "Нет данных", "nvidia-smi недоступна"));
+      }
+
+      const ol = snap.ollama_runtime || {};
+      if (ol.online && Array.isArray(ol.models) && ol.models.length > 0) {
+        const m = ol.models[0];
+        kpiGrid.appendChild(makeKpi("Ollama GPU", `${m.gpu_percent}% VRAM`, `${m.name} (${m.vram_mb} МБ)`));
+      } else {
+        kpiGrid.appendChild(makeKpi("Ollama GPU", ol.online ? "Ожидание" : "Офлайн", ol.online ? "модель выгружена" : "сервер не отвечает"));
+      }
+
+      const disks = Array.isArray(sys.disks) ? sys.disks : [];
+      if (disks.length > 0) {
+        const d0 = disks[0];
+        let dSub = `свободно ${d0.free_gb} из ${d0.total_gb} ГБ`;
+        if (snap.delta && snap.delta.disk_c_delta_gb !== undefined) {
+          const dd = snap.delta.disk_c_delta_gb;
+          dSub += ` (${dd >= 0 ? "+" : ""}${dd} ГБ)`;
+        }
+        kpiGrid.appendChild(makeKpi(`Диск ${d0.drive}`, `занято ${d0.used_percent}%`, dSub));
+      }
+
+      const temp = snap.temp_summary || {};
+      kpiGrid.appendChild(
+        makeKpi("Питание / %TEMP%", snap.power_scheme || "н/д", `%TEMP%: ${temp.size_mb ?? 0} МБ (${temp.files ?? 0} файлов)`)
+      );
+
+      diagAlerts.innerHTML = "";
+      const alerts = Array.isArray(snap.alerts) ? snap.alerts : [];
+      if (alerts.length === 0) {
+        const ok = document.createElement("div");
+        ok.className = "alert-ok";
+        ok.textContent = "Критических предупреждений по RAM, VRAM, дискам и температуре не обнаружено.";
+        diagAlerts.appendChild(ok);
+      } else {
+        alerts.forEach((txt) => {
+          const div = document.createElement("div");
+          div.className = "alert-item";
+          div.textContent = "! " + txt;
+          diagAlerts.appendChild(div);
+        });
+      }
+
+      procTbody.innerHTML = "";
+      const procs = Array.isArray(snap.top_processes) ? snap.top_processes : [];
+      if (procs.length === 0) {
+        procTbody.innerHTML = '<tr><td colspan="4">Процессы не получены</td></tr>';
+      } else {
+        procs.forEach((p) => {
+          const tr = document.createElement("tr");
+          [p.name, p.count, p.ram_mb, p.cpu_sec].forEach((val) => {
+            const td = document.createElement("td");
+            td.textContent = String(val);
+            tr.appendChild(td);
+          });
+          procTbody.appendChild(tr);
+        });
+      }
+
+      startupTbody.innerHTML = "";
+      const st = Array.isArray(snap.startup_items) ? snap.startup_items : [];
+      if (st.length === 0) {
+        startupTbody.innerHTML = '<tr><td colspan="2">Список пуст или ограничен правами</td></tr>';
+      } else {
+        st.forEach((s) => {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = s.name;
+          td1.title = s.command || "";
+          const td2 = document.createElement("td");
+          td2.textContent = s.source;
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          startupTbody.appendChild(tr);
+        });
+      }
+    }
+
+    function setSortMessage(kind, text) {
+      sortStatusBox.innerHTML = "";
+      if (!text) return;
+      const div = document.createElement("div");
+      div.className = kind === "err" ? "alert-err" : kind === "ok" ? "alert-ok" : "alert-item";
+      div.textContent = text;
+      sortStatusBox.appendChild(div);
+    }
+
+    function renderSortStatus(status) {
+      if (!status) return;
+      const pending = status.pending_plan;
+      const undo = status.last_undo;
+
+      if (pending && Array.isArray(pending.by_category) && pending.total_files > 0) {
+        sortPlanWrap.style.display = "block";
+        sortPlanTitle.textContent = `Предпросмотр: ${pending.folder} (файлов: ${pending.total_files}, пропущено ярлыков/системных: ${pending.skipped_count || 0})`;
+        sortPlanTbody.innerHTML = "";
+        pending.by_category.forEach((row) => {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = row.category;
+          const td2 = document.createElement("td");
+          td2.textContent = String(row.count);
+          const td3 = document.createElement("td");
+          td3.textContent = (row.examples || []).join(", ");
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          tr.appendChild(td3);
+          sortPlanTbody.appendChild(tr);
+        });
+        sortApplyBtn.disabled = false;
+      } else {
+        sortPlanWrap.style.display = "none";
+        sortApplyBtn.disabled = true;
+      }
+
+      if (undo && undo.moved_count > 0) {
+        sortUndoBtn.disabled = false;
+        undoInfo.textContent = `Доступен откат (Undo): ${undo.folder} — перемещено файлов: ${undo.moved_count} (${undo.applied_at}).`;
+      } else {
+        sortUndoBtn.disabled = true;
+        undoInfo.textContent = "Журнал отката пуст.";
+      }
+    }
+
+    async function loadDiagnostics() {
+      refreshDiagBtn.disabled = true;
+      refreshDiagBtn.textContent = "Сбор данных...";
+      try {
+        const res = await fetch("/api/diagnostics");
+        const data = await res.json();
+        if (!res.ok) {
+          setSortMessage("err", data.error || `Ошибка сервера (${res.status})`);
+        } else {
+          if (data.diagnostics) renderDiagnostics(data.diagnostics);
+          if (data.sort_status) renderSortStatus(data.sort_status);
+        }
+      } catch (err) {
+        setSortMessage(
+          "err",
+          "Нет связи с локальным сервером http://127.0.0.1:8765 (" + err.message + "). Проверьте, что окно «Qwen Agent Web» открыто (если ранее была запущена старая версия, закройте её и откройте ярлык заново)."
+        );
+      } finally {
+        refreshDiagBtn.disabled = false;
+        refreshDiagBtn.textContent = "Обновить диагностику";
+      }
+    }
+
+    refreshDiagBtn.addEventListener("click", loadDiagnostics);
+
+    adviceBtn.addEventListener("click", async () => {
+      adviceBtn.disabled = true;
+      adviceBox.style.display = "block";
+      adviceBox.textContent = "Анализирую снимок через локальную модель...";
+      try {
+        const res = await fetch("/api/diagnostics/advice", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ snapshot: lastSnapshot }),
+        });
+        const data = await res.json();
+        adviceBox.textContent = `[${data.source}] Советы по производительности:\n\n${data.advice || data.error}`;
+      } catch (err) {
+        adviceBox.textContent = "Ошибка получения советов: " + err.message;
+      } finally {
+        adviceBtn.disabled = false;
+      }
+    });
+
+    document.querySelectorAll(".sort-quick").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sortInput.value = btn.dataset.folder || "";
+      });
+    });
+
+    sortPlanBtn.addEventListener("click", async () => {
+      const folder = sortInput.value.trim();
+      if (!folder) {
+        setSortMessage("err", "Укажите папку для анализа.");
+        return;
+      }
+      sortPlanBtn.disabled = true;
+      setSortMessage("warn", "Анализирую папку (ничего не перемещаю)...");
+      try {
+        const res = await fetch("/api/sort/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folder }),
+        });
+        const data = await res.json();
+        renderSortStatus(data.sort_status);
+        if (!res.ok || !data.plan || !data.plan.ok) {
+          setSortMessage("err", (data.plan && data.plan.error) || data.error || "Ошибка построения плана");
+        } else if (data.plan.total_files === 0) {
+          setSortMessage("ok", data.plan.message || "Файлов для сортировки не найдено.");
+        } else {
+          setSortMessage("warn", `План готов (${data.plan.total_files} файлов). Проверьте таблицу ниже и нажмите «2. Применить план», если всё верно.`);
+        }
+      } catch (err) {
+        setSortMessage("err", "Ошибка запроса: " + err.message);
+      } finally {
+        sortPlanBtn.disabled = false;
+      }
+    });
+
+    sortApplyBtn.addEventListener("click", async () => {
+      sortApplyBtn.disabled = true;
+      setSortMessage("warn", "Выполняю перемещение файлов...");
+      try {
+        const res = await fetch("/api/sort/apply", { method: "POST" });
+        const data = await res.json();
+        renderSortStatus(data.sort_status);
+        if (!res.ok || !data.result || !data.result.ok) {
+          setSortMessage("err", (data.result && data.result.error) || data.error || "Ошибка применения плана");
+        } else {
+          setSortMessage("ok", data.result.message);
+        }
+      } catch (err) {
+        setSortMessage("err", "Ошибка запроса: " + err.message);
+      }
+    });
+
+    sortUndoBtn.addEventListener("click", async () => {
+      sortUndoBtn.disabled = true;
+      setSortMessage("warn", "Откатываю последнюю сортировку...");
+      try {
+        const res = await fetch("/api/sort/undo", { method: "POST" });
+        const data = await res.json();
+        renderSortStatus(data.sort_status);
+        if (!res.ok || !data.result || !data.result.ok) {
+          setSortMessage("err", (data.result && data.result.error) || data.error || "Ошибка отката");
+        } else {
+          setSortMessage("ok", data.result.message);
+        }
+      } catch (err) {
+        setSortMessage("err", "Ошибка запроса: " + err.message);
+      }
+    });
+
+    addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.1. Можешь общаться в чате или открыть вкладку «ПК и сортировка» сверху.");
     loadMemory();
   </script>
 </body>
