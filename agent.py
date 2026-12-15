@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import apps_audit
 import organizer
 import pc_diag
 import tools
@@ -42,6 +43,7 @@ BASE_SYSTEM_PROMPT = (
     '- "open_folder": открыть папку в Проводнике Windows. В arg передай имя или путь папки.\n'
     '- "sysinfo": краткая сводка ПК (ОС, CPU, RAM, диски). В arg передай "".\n'
     '- "perf": подробная диагностика производительности (GPU/VRAM, Ollama, топ процессов, автозагрузка, схема питания, %TEMP%). В arg передай "".\n'
+    '- "apps_audit": аудит установленных приложений Windows (игры-призраки, фейковые размеры вроде 1.3 ТБ, крупные программы — строго только чтение). В arg передай название для поиска (например "South Park") или "" для общей сводки.\n'
     '- "sort_plan": построить БЕЗОПАСНЫЙ предпросмотр сортировки папки (ничего не перемещает). В arg передай имя или путь папки (например "Downloads").\n'
     '- "sort_apply": применить последний план сортировки. Вызывай ТОЛЬКО если пользователь прямо подтвердил ("примени план", "подтверждаю сортировку"). В arg передай "".\n'
     '- "sort_undo": откатить последнюю сортировку файлов назад. В arg передай "".\n'
@@ -67,6 +69,17 @@ ADVICE_SYSTEM_PROMPT = (
     "на что обратить внимание по RAM, GPU/VRAM (и выгрузке Ollama на GPU), топ-процессам, автозагрузке, схеме питания и %TEMP%. "
     "ЖЕЛЕЗНЫЕ ПРАВИЛА: никогда не советуй отключать Windows Defender (MsMpEng), SecurityHealth, Windows Update "
     "или системные драйверы MSI/AMD. Опирайся строго на цифры из снимка, ничего не выдумывай."
+)
+
+APPS_ADVICE_SYSTEM_PROMPT = (
+    "Ты опытный инженер по обслуживанию Windows 11. "
+    "На основе точного аудита установленных приложений дай 3–5 конкретных, понятных и БЕЗОПАСНЫХ советов на русском языке: "
+    "какие «призрачные» записи удалённых игр можно безопасно убрать во вкладке «Приложения» (с .reg-бэкапом), "
+    "почему у отдельных игр отображается фейковый вес вроде 1.3–1.9 ТБ, и какие живые программы с аномалией размера "
+    "(папка на диске есть!) НЕЛЬЗЯ удалять из реестра. "
+    "ЖЕЛЕЗНЫЕ ПРАВИЛА: никогда не советуй удалять Windows Defender, SecurityHealth, драйверы (NVIDIA/AMD/Intel/Realtek/MSI), "
+    "Visual C++, .NET, WebView2, AdGuard, Python, Git, Ollama и системные компоненты Windows. "
+    "Опирайся строго на факты из отчёта, ничего не выдумывай."
 )
 
 
@@ -95,6 +108,11 @@ def tool_perf(_: str = "") -> str:
     return pc_diag.format_diagnostics_text(snapshot)
 
 
+def tool_apps_audit(query: str = "") -> str:
+    audit = apps_audit.collect_apps_audit()
+    return apps_audit.format_apps_audit_text(audit, query=query)
+
+
 def tool_sort_plan(folder: str) -> str:
     return organizer.tool_sort_plan(folder)
 
@@ -116,6 +134,7 @@ TOOLS = {
     "open_folder": tool_open_folder,
     "sysinfo": tool_sysinfo,
     "perf": tool_perf,
+    "apps_audit": tool_apps_audit,
     "sort_plan": tool_sort_plan,
     "sort_apply": tool_sort_apply,
     "sort_undo": tool_sort_undo,
@@ -212,6 +231,26 @@ def choose_action_rules(user_text: str) -> tuple[str, str]:
             ("план сортировки", "сгруппируй файлы", "рассортируй", "отсортируй", "сортировку", "сортировка"),
         )
         return "sort_plan", folder or "Downloads"
+    if any(
+        word in text
+        for word in (
+            "установленн",
+            "приложен",
+            "призрак",
+            "south park",
+            "удалённые игр",
+            "удаленные игр",
+            "битый размер",
+            "фейковый размер",
+            "реестр программ",
+        )
+    ):
+        query = ""
+        if "south park" in text:
+            query = "South Park"
+        elif any(w in text for w in ("призрак", "удалённые игр", "удаленные игр")):
+            query = "призраки"
+        return "apps_audit", query
     if any(word in text for word in ("производительност", "процесс", "автозагрузк", "vram", "видеокарт", "gpu", "температур", "питани")):
         return "perf", ""
     if any(word in text for word in ("диск", "ram", "озу", "процессор", "cpu", "система", "диагностик", "место на")):
@@ -344,6 +383,50 @@ def advise_performance_llm(snapshot: dict[str, object]) -> dict[str, str]:
         return {"source": "rules", "advice": "\n".join(lines)}
 
 
+def advise_apps_llm(audit: dict[str, object]) -> dict[str, str]:
+    audit_text = apps_audit.format_apps_audit_text(audit)
+    messages = [
+        {"role": "system", "content": APPS_ADVICE_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Вот актуальный аудит установленных приложений Windows:\n\n{audit_text}\n\n"
+                "Дай краткий разбор ситуации и 3–5 конкретных безопасных рекомендаций по управлению приложениями."
+            ),
+        },
+    ]
+    try:
+        advice = call_ollama(messages, json_mode=False, temperature=0.1, num_predict=450)
+        if not advice:
+            raise ValueError("Пустой ответ")
+        return {"source": "ollama", "advice": advice}
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+        apps = audit.get("apps") if isinstance(audit.get("apps"), list) else []
+        ghosts = [a for a in apps if isinstance(a, dict) and a.get("status") == "ghost"]
+        live_anomalies = [
+            a for a in apps if isinstance(a, dict) and a.get("size_anomaly") and a.get("status") != "ghost"
+        ]
+        lines = ["Ollama сейчас недоступна — базовая оценка приложений по правилам:"]
+        if ghosts:
+            sample = ", ".join(str(a["name"]) for a in ghosts[:5])
+            lines.append(
+                f"- Найдено {len(ghosts)} призрачных записей (папка и деинсталлятор отсутствуют), например: {sample}. "
+                "Их можно безопасно выбрать галочками во вкладке «Приложения» и очистить после создания .reg-бэкапа."
+            )
+        else:
+            lines.append("- Призрачных записей удалённых программ не обнаружено.")
+        if live_anomalies:
+            names = ", ".join(f"{a['name']} ({a['size_gb']} ГБ)" for a in live_anomalies[:3])
+            lines.append(
+                f"- Живые программы с битым размером в реестре: {names}. Их папки на диске существуют — "
+                "НЕ удаляй их ключи реестра; это просто ошибка поля EstimatedSize у установщика."
+            )
+        lines.append(
+            "- Никогда не удаляй драйверы (NVIDIA/AMD/Intel/Realtek/MSI), Visual C++, .NET, WebView2, AdGuard и системные компоненты Windows."
+        )
+        return {"source": "rules", "advice": "\n".join(lines)}
+
+
 def choose_action(
     user_text: str,
     history: list[dict[str, str]] | None = None,
@@ -441,7 +524,7 @@ def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> di
 
 if __name__ == "__main__":
     chat_history: list[dict[str, str]] = []
-    print(f"Локальный ИИ-помощник v2.1 (ReAct + диагностика ПК + безопасная сортировка + {OLLAMA_MODEL}).")
+    print(f"Локальный ИИ-помощник v2.2 (ReAct + диагностика ПК + сортировка + аудит приложений + {OLLAMA_MODEL}).")
     print("Введите 'выход' для завершения.\n")
     while True:
         query = input("Вы: ").strip()

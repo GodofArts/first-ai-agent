@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import agent
+import apps_audit
 import organizer
 import pc_diag
 import web
@@ -142,6 +143,70 @@ class TestWebInterface(unittest.TestCase):
             self.assertEqual(st3, 200)
             self.assertEqual(d3["result"]["restored_count"], 1)
             self.assertTrue((folder / "doc.pdf").exists())
+
+    def test_apps_endpoints(self) -> None:
+        fake_audit = {
+            "scanned_at": "2026-12-15 18:10:00",
+            "system_disk_gb": 454.6,
+            "total_apps": 2,
+            "ghost_count": 1,
+            "anomaly_count": 1,
+            "protected_count": 1,
+            "live_count": 1,
+            "declared_total_gb": 1328.5,
+            "anomaly_declared_gb": 1328.0,
+            "realistic_total_gb": 0.5,
+            "warnings": [],
+            "backups_dir": str(Path(self.tmp_dir.name) / "reg_backups"),
+            "recent_cleanups": [],
+            "apps": [
+                {
+                    "id": "HKLM32::SouthPark_is1",
+                    "scope": "HKLM32",
+                    "subkey": "SouthPark_is1",
+                    "full_reg_path": r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\SouthPark_is1",
+                    "requires_uac": True,
+                    "name": "South Park",
+                    "publisher": "dixen18",
+                    "version": "",
+                    "install_date": "",
+                    "size_kb": 1392508928,
+                    "size_gb": 1328.0,
+                    "size_anomaly": True,
+                    "install_location": r"C:\Games\South Park",
+                    "uninstall_exe": r"C:\Games\South Park\unins000.exe",
+                    "loc_exists": False,
+                    "exe_exists": False,
+                    "status": "ghost",
+                    "status_label": "Призрак",
+                    "can_clean": True,
+                    "reason": "Папка установки и деинсталлятор отсутствуют на диске",
+                }
+            ],
+        }
+        with patch("apps_audit.collect_apps_audit", return_value=fake_audit):
+            st, data = self.request_json("GET", "/api/apps")
+            self.assertEqual(st, 200)
+            self.assertEqual(data["audit"]["ghost_count"], 1)
+
+            st_prev, d_prev = self.request_json("POST", "/api/apps/clean/preview", {"ids": ["HKLM32::SouthPark_is1"]})
+            self.assertEqual(st_prev, 200)
+            self.assertTrue(d_prev["preview"]["ok"])
+            self.assertTrue(d_prev["preview"]["requires_uac"])
+
+            st_bad, _ = self.request_json("POST", "/api/apps/clean/preview", {"ids": []})
+            self.assertEqual(st_bad, 400)
+
+        with patch("agent.advise_apps_llm", return_value={"source": "ollama", "advice": "Очисти призрака South Park."}):
+            st_adv, d_adv = self.request_json("POST", "/api/apps/advice", {"audit": fake_audit})
+            self.assertEqual(st_adv, 200)
+            self.assertIn("South Park", d_adv["advice"])
+
+        fake_exec = {"ok": True, "deleted_count": 1, "message": "Удалено 1", "audit": fake_audit}
+        with patch("apps_audit.execute_ghost_cleanup", return_value=fake_exec):
+            st_ex, d_ex = self.request_json("POST", "/api/apps/clean/execute", {"ids": ["HKLM32::SouthPark_is1"]})
+            self.assertEqual(st_ex, 200)
+            self.assertEqual(d_ex["result"]["deleted_count"], 1)
 
 
 if __name__ == "__main__":

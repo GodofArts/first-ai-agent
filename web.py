@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import agent
+import apps_audit
 import organizer
 import pc_diag
 
@@ -58,6 +59,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             snapshot = pc_diag.collect_diagnostics()
             status = organizer.get_sort_status()
             self.send_json({"diagnostics": snapshot, "sort_status": status})
+            return
+        if self.path == "/api/apps":
+            audit = apps_audit.collect_apps_audit()
+            self.send_json({"audit": audit})
             return
         self.send_json({"error": "Маршрут не найден"}, status=404)
 
@@ -138,6 +143,53 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_json({"result": res, "sort_status": sort_status}, status=code)
             return
 
+        if self.path == "/api/apps/advice":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            audit = data.get("audit")
+            if not isinstance(audit, dict):
+                audit = apps_audit.collect_apps_audit()
+            result = agent.advise_apps_llm(audit)
+            self.send_json(result)
+            return
+
+        if self.path == "/api/apps/clean/preview":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            ids = data.get("ids")
+            if not isinstance(ids, list) or not ids:
+                self.send_json({"error": "Передайте непустой список ids для предпросмотра очистки"}, status=400)
+                return
+            preview = apps_audit.preview_ghost_cleanup([str(x) for x in ids])
+            code = 200 if preview.get("ok") else 400
+            self.send_json({"preview": preview}, status=code)
+            return
+
+        if self.path == "/api/apps/clean/execute":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            ids = data.get("ids")
+            if not isinstance(ids, list) or not ids:
+                self.send_json({"error": "Передайте непустой список ids для очистки"}, status=400)
+                return
+            with CHAT_LOCK:
+                res = apps_audit.execute_ghost_cleanup([str(x) for x in ids])
+            code = 200 if res.get("ok") else 400
+            self.send_json({"result": res, "audit": res.get("audit")}, status=code)
+            return
+
+        if self.path == "/api/apps/backups/open":
+            res = apps_audit.open_backups_folder()
+            code = 200 if res.get("ok") else 400
+            self.send_json(res, status=code)
+            return
+
         if self.path != "/api/chat":
             self.send_json({"error": "Маршрут не найден"}, status=404)
             return
@@ -162,7 +214,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), AgentHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"Веб-интерфейс Qwen Agent v2.1 запущен: {url}")
+    print(f"Веб-интерфейс Qwen Agent v2.2 запущен: {url}")
     print("Для остановки нажмите Ctrl+C в этом окне.")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

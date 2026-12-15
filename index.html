@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Qwen Agent v2.1 — ПК-помощник</title>
+  <title>Qwen Agent v2.2 — ПК-помощник</title>
   <style>
     :root {
       --bg: #0c0a18;
@@ -89,8 +89,26 @@
     }
     .mem-del:hover { color: var(--danger); }
 
-    /* Вкладка ПК и сортировка */
-    #tab-pc { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
+    /* Вкладка ПК и сортировка + Вкладка Приложения */
+    #tab-pc, #tab-apps { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
+    .pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      border: 1px solid var(--border); white-space: nowrap;
+    }
+    .pill-ghost { background: rgba(255,107,129,0.16); border-color: rgba(255,107,129,0.55); color: #ffb3be; }
+    .pill-anomaly { background: rgba(245,166,35,0.16); border-color: rgba(245,166,35,0.55); color: #ffd588; }
+    .pill-ok { background: rgba(46,204,113,0.14); border-color: rgba(46,204,113,0.45); color: #9cf2bf; }
+    .pill-prot { background: rgba(154,147,184,0.14); border-color: rgba(154,147,184,0.35); color: var(--muted); }
+    .chip.active-filter {
+      background: linear-gradient(135deg, var(--accent-2), var(--accent));
+      color: #fff; border-color: transparent;
+    }
+    .btn-danger {
+      padding: 9px 16px; border-radius: 10px; border: 1px solid var(--danger); cursor: pointer; font-weight: 600; font-size: 14px;
+      background: rgba(255,107,129,0.18); color: #ffd0d7;
+    }
+    .sub-cell { font-size: 11.5px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+    .size-anom { color: #ffd588; font-weight: 700; }
     .card {
       background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
     }
@@ -148,6 +166,7 @@
     <div class="tabs">
       <button class="tab-btn active" id="btn-tab-chat" type="button">Чат</button>
       <button class="tab-btn" id="btn-tab-pc" type="button">ПК и сортировка</button>
+      <button class="tab-btn" id="btn-tab-apps" type="button">Приложения</button>
     </div>
     <button class="btn-sec" id="clear-btn" type="button">Новый чат</button>
   </header>
@@ -156,10 +175,10 @@
     <section class="chat-col">
       <div id="messages"></div>
       <div class="chips">
+        <button class="chip" type="button">Проверь установленные приложения и найди игры-призраки</button>
         <button class="chip" type="button">Проверь производительность ПК и процессы</button>
         <button class="chip" type="button">Найди папку Mount and Blade II Bannerlord</button>
         <button class="chip" type="button">Прочитай файл README.md</button>
-        <button class="chip" type="button">Посчитай (25 + 15) * 3</button>
         <button class="chip" type="button">Что ты помнишь обо мне?</button>
       </div>
       <form class="chat-form" id="chat-form">
@@ -233,6 +252,66 @@
     </div>
   </section>
 
+  <section class="tab-view" id="tab-apps">
+    <div class="card">
+      <div class="card-head">
+        <h2>Установленные приложения Windows и очистка «призраков»</h2>
+        <div class="btn-row">
+          <button class="btn-sec" id="refresh-apps-btn" type="button">Сканировать приложения</button>
+          <button class="btn-primary" id="apps-advice-btn" type="button">Совет ИИ по приложениям</button>
+          <button class="btn-sec" id="apps-backups-btn" type="button">Открыть бэкапы (.reg)</button>
+        </div>
+      </div>
+      <div class="kpi-grid" id="apps-kpi-grid"></div>
+      <div id="apps-status-box" style="margin-bottom: 10px;"></div>
+      <div class="advice-box" id="apps-advice-box"></div>
+
+      <div class="btn-row" style="margin-bottom: 12px; justify-content: space-between;">
+        <div class="btn-row">
+          <button class="chip apps-filter active-filter" type="button" data-filter="ghost">Призраки</button>
+          <button class="chip apps-filter" type="button" data-filter="anomaly">Аномалии размера</button>
+          <button class="chip apps-filter" type="button" data-filter="heavy">Тяжёлые (&gt; 0.5 ГБ)</button>
+          <button class="chip apps-filter" type="button" data-filter="all">Все</button>
+        </div>
+        <input id="apps-search-input" type="text" placeholder="Поиск по названию, издателю или папке..." style="max-width: 340px;" />
+      </div>
+
+      <div class="btn-row" style="margin-bottom: 12px;">
+        <button class="btn-sec" id="apps-select-all-btn" type="button">Выбрать все видимые призраки</button>
+        <button class="btn-sec" id="apps-clear-sel-btn" type="button">Снять выбор</button>
+        <button class="btn-warn" id="apps-preview-btn" type="button" disabled>1. Проверить план очистки (0)</button>
+        <button class="btn-danger" id="apps-execute-btn" type="button" disabled>2. Создать .reg-бэкап и очистить</button>
+      </div>
+
+      <div class="table-wrap" id="apps-preview-wrap" style="display: none; margin-bottom: 14px;">
+        <h3 id="apps-preview-title">Предпросмотр плана очистки реестра</h3>
+        <table>
+          <thead><tr><th>Приложение</th><th>Путь ключа реестра</th><th>Права</th></tr></thead>
+          <tbody id="apps-preview-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="table-wrap">
+        <h3 id="apps-table-title">Список приложений</h3>
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 34px;"></th>
+              <th>Приложение</th>
+              <th>Статус</th>
+              <th>Заявленный вес</th>
+              <th>Папка и причина</th>
+            </tr>
+          </thead>
+          <tbody id="apps-tbody"><tr><td colspan="5">Откройте вкладку или нажмите «Сканировать приложения»</td></tr></tbody>
+        </table>
+      </div>
+      <div class="muted-note" id="apps-history-note">
+        Защита: галочки доступны ТОЛЬКО для подтверждённых призраков (папка и деинсталлятор отсутствуют на диске). Перед удалением автоматически создаётся .reg-бэкап (откат двойным кликом). Системные компоненты, драйверы, Visual C++, .NET и живые программы с битым размером (как Star Wars) защищены.
+      </div>
+    </div>
+  </section>
+
   <script>
     const messagesEl = document.getElementById("messages");
     const memoryEl = document.getElementById("memory-list");
@@ -243,8 +322,10 @@
 
     const btnTabChat = document.getElementById("btn-tab-chat");
     const btnTabPc = document.getElementById("btn-tab-pc");
+    const btnTabApps = document.getElementById("btn-tab-apps");
     const tabChat = document.getElementById("tab-chat");
     const tabPc = document.getElementById("tab-pc");
+    const tabApps = document.getElementById("tab-apps");
 
     const kpiGrid = document.getElementById("kpi-grid");
     const diagAlerts = document.getElementById("diag-alerts");
@@ -264,22 +345,54 @@
     const sortPlanTbody = document.getElementById("sort-plan-tbody");
     const undoInfo = document.getElementById("undo-info");
 
+    const appsKpiGrid = document.getElementById("apps-kpi-grid");
+    const appsStatusBox = document.getElementById("apps-status-box");
+    const appsAdviceBox = document.getElementById("apps-advice-box");
+    const appsTbody = document.getElementById("apps-tbody");
+    const appsTableTitle = document.getElementById("apps-table-title");
+    const appsSearchInput = document.getElementById("apps-search-input");
+    const refreshAppsBtn = document.getElementById("refresh-apps-btn");
+    const appsAdviceBtn = document.getElementById("apps-advice-btn");
+    const appsBackupsBtn = document.getElementById("apps-backups-btn");
+    const appsSelectAllBtn = document.getElementById("apps-select-all-btn");
+    const appsClearSelBtn = document.getElementById("apps-clear-sel-btn");
+    const appsPreviewBtn = document.getElementById("apps-preview-btn");
+    const appsExecuteBtn = document.getElementById("apps-execute-btn");
+    const appsPreviewWrap = document.getElementById("apps-preview-wrap");
+    const appsPreviewTitle = document.getElementById("apps-preview-title");
+    const appsPreviewTbody = document.getElementById("apps-preview-tbody");
+    const appsHistoryNote = document.getElementById("apps-history-note");
+
     let lastSnapshot = null;
     let pcLoadedOnce = false;
+    let lastAppsAudit = null;
+    let appsLoadedOnce = false;
+    let appsFilter = "ghost";
+    let selectedGhostIds = new Set();
+    let approvedPreviewIds = [];
 
     function switchTab(name) {
       const isChat = name === "chat";
+      const isPc = name === "pc";
+      const isApps = name === "apps";
       btnTabChat.classList.toggle("active", isChat);
-      btnTabPc.classList.toggle("active", !isChat);
+      btnTabPc.classList.toggle("active", isPc);
+      btnTabApps.classList.toggle("active", isApps);
       tabChat.classList.toggle("active", isChat);
-      tabPc.classList.toggle("active", !isChat);
-      if (!isChat && !pcLoadedOnce) {
+      tabPc.classList.toggle("active", isPc);
+      tabApps.classList.toggle("active", isApps);
+      if (isPc && !pcLoadedOnce) {
         pcLoadedOnce = true;
         loadDiagnostics();
+      }
+      if (isApps && !appsLoadedOnce) {
+        appsLoadedOnce = true;
+        loadAppsAudit();
       }
     }
     btnTabChat.addEventListener("click", () => switchTab("chat"));
     btnTabPc.addEventListener("click", () => switchTab("pc"));
+    btnTabApps.addEventListener("click", () => switchTab("apps"));
 
     function addMsg(role, text, trace = "") {
       const box = document.createElement("div");
@@ -673,7 +786,320 @@
       }
     });
 
-    addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.1. Можешь общаться в чате или открыть вкладку «ПК и сортировка» сверху.");
+    /* ----- Вкладка «Приложения» ----- */
+    function setAppsMessage(kind, text) {
+      appsStatusBox.innerHTML = "";
+      if (!text) return;
+      const div = document.createElement("div");
+      div.className = kind === "err" ? "alert-err" : kind === "ok" ? "alert-ok" : "alert-item";
+      div.textContent = text;
+      appsStatusBox.appendChild(div);
+    }
+
+    function resetAppsPreview() {
+      approvedPreviewIds = [];
+      appsPreviewWrap.style.display = "none";
+      appsPreviewTbody.innerHTML = "";
+      appsExecuteBtn.disabled = true;
+      appsPreviewBtn.textContent = `1. Проверить план очистки (${selectedGhostIds.size})`;
+      appsPreviewBtn.disabled = selectedGhostIds.size === 0;
+    }
+
+    function getFilteredApps() {
+      if (!lastAppsAudit || !Array.isArray(lastAppsAudit.apps)) return [];
+      const q = (appsSearchInput.value || "").trim().toLowerCase();
+      return lastAppsAudit.apps.filter((app) => {
+        if (appsFilter === "ghost" && app.status !== "ghost") return false;
+        if (appsFilter === "anomaly" && !app.size_anomaly) return false;
+        if (appsFilter === "heavy" && !(typeof app.size_gb === "number" && app.size_gb >= 0.5)) return false;
+        if (q) {
+          const hay = `${app.name || ""} ${app.publisher || ""} ${app.install_location || ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function formatSizeCell(app) {
+      if (app.size_gb === null || app.size_gb === undefined) return "н/д";
+      if (app.size_gb >= 1024) {
+        return `${(app.size_gb / 1024).toFixed(2)} ТБ (${app.size_gb} ГБ)`;
+      }
+      return `${app.size_gb} ГБ`;
+    }
+
+    function renderAppsTable() {
+      const rows = getFilteredApps();
+      appsTableTitle.textContent = `Показано записей: ${rows.length} (выбрано призраков: ${selectedGhostIds.size})`;
+      appsTbody.innerHTML = "";
+      if (rows.length === 0) {
+        appsTbody.innerHTML = '<tr><td colspan="5">По выбранному фильтру записей нет.</td></tr>';
+        return;
+      }
+      rows.forEach((app) => {
+        const tr = document.createElement("tr");
+
+        const tdChk = document.createElement("td");
+        if (app.can_clean) {
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = selectedGhostIds.has(app.id);
+          cb.addEventListener("change", () => {
+            if (cb.checked) selectedGhostIds.add(app.id);
+            else selectedGhostIds.delete(app.id);
+            resetAppsPreview();
+            appsTableTitle.textContent = `Показано записей: ${rows.length} (выбрано призраков: ${selectedGhostIds.size})`;
+          });
+          tdChk.appendChild(cb);
+        } else {
+          tdChk.textContent = "—";
+          tdChk.style.color = "var(--muted)";
+        }
+        tr.appendChild(tdChk);
+
+        const tdName = document.createElement("td");
+        const titleDiv = document.createElement("div");
+        titleDiv.style.fontWeight = "600";
+        titleDiv.textContent = app.name;
+        const pubDiv = document.createElement("div");
+        pubDiv.className = "sub-cell";
+        pubDiv.textContent = [app.publisher, app.version, app.scope].filter(Boolean).join(" · ");
+        tdName.appendChild(titleDiv);
+        tdName.appendChild(pubDiv);
+        tr.appendChild(tdName);
+
+        const tdStatus = document.createElement("td");
+        const pill = document.createElement("span");
+        pill.className =
+          "pill " +
+          (app.status === "ghost"
+            ? "pill-ghost"
+            : app.status === "anomaly" || app.size_anomaly
+            ? "pill-anomaly"
+            : app.status === "protected"
+            ? "pill-prot"
+            : "pill-ok");
+        pill.textContent = app.status_label || app.status;
+        tdStatus.appendChild(pill);
+        if (app.status === "ghost" && app.size_anomaly) {
+          const anomPill = document.createElement("span");
+          anomPill.className = "pill pill-anomaly";
+          anomPill.style.marginLeft = "4px";
+          anomPill.textContent = "Фейк-вес";
+          tdStatus.appendChild(anomPill);
+        }
+        tr.appendChild(tdStatus);
+
+        const tdSize = document.createElement("td");
+        tdSize.textContent = formatSizeCell(app);
+        if (app.size_anomaly) tdSize.className = "size-anom";
+        tr.appendChild(tdSize);
+
+        const tdReason = document.createElement("td");
+        const reasonDiv = document.createElement("div");
+        reasonDiv.textContent = app.reason || "";
+        tdReason.appendChild(reasonDiv);
+        if (app.install_location) {
+          const locDiv = document.createElement("div");
+          locDiv.className = "sub-cell";
+          locDiv.textContent = app.install_location;
+          tdReason.appendChild(locDiv);
+        }
+        tr.appendChild(tdReason);
+
+        appsTbody.appendChild(tr);
+      });
+    }
+
+    function renderAppsAudit(audit) {
+      lastAppsAudit = audit;
+      const validGhostIds = new Set(
+        (audit.apps || []).filter((a) => a.can_clean).map((a) => a.id)
+      );
+      selectedGhostIds = new Set([...selectedGhostIds].filter((id) => validGhostIds.has(id)));
+      resetAppsPreview();
+
+      appsKpiGrid.innerHTML = "";
+      appsKpiGrid.appendChild(
+        makeKpi("Всего записей", String(audit.total_apps ?? 0), `Живых: ${audit.live_count ?? 0} · Защищено: ${audit.protected_count ?? 0}`)
+      );
+      appsKpiGrid.appendChild(
+        makeKpi("Игры / призраки", String(audit.ghost_count ?? 0), "папка и деинсталлятор отсутствуют")
+      );
+      appsKpiGrid.appendChild(
+        makeKpi("Аномалии веса", String(audit.anomaly_count ?? 0), `фейковых: ${audit.anomaly_declared_gb ?? 0} ГБ`)
+      );
+      appsKpiGrid.appendChild(
+        makeKpi("Реалистичный вес", `${audit.realistic_total_gb ?? 0} ГБ`, `по реестру с фейками: ${audit.declared_total_gb ?? 0} ГБ`)
+      );
+
+      if (Array.isArray(audit.warnings) && audit.warnings.length > 0) {
+        setAppsMessage("warn", audit.warnings.join(" | "));
+      }
+      if (Array.isArray(audit.recent_cleanups) && audit.recent_cleanups.length > 0) {
+        const last = audit.recent_cleanups[audit.recent_cleanups.length - 1];
+        appsHistoryNote.textContent =
+          `Последняя очистка: ${last.cleaned_at} — удалено ${last.deleted_count} призраков. ` +
+          `Бэкапы .reg (откат двойным кликом): ${last.backup_dir}`;
+      }
+      renderAppsTable();
+    }
+
+    async function loadAppsAudit() {
+      refreshAppsBtn.disabled = true;
+      refreshAppsBtn.textContent = "Сканирую реестр...";
+      try {
+        const res = await fetch("/api/apps");
+        const data = await res.json();
+        if (!res.ok || !data.audit) {
+          setAppsMessage("err", data.error || `Ошибка сервера (${res.status})`);
+        } else {
+          setAppsMessage("", "");
+          renderAppsAudit(data.audit);
+        }
+      } catch (err) {
+        setAppsMessage(
+          "err",
+          "Нет связи с локальным сервером http://127.0.0.1:8765 (" + err.message + "). Перезапустите ярлык «Qwen Agent Web»."
+        );
+      } finally {
+        refreshAppsBtn.disabled = false;
+        refreshAppsBtn.textContent = "Сканировать приложения";
+      }
+    }
+
+    refreshAppsBtn.addEventListener("click", loadAppsAudit);
+
+    document.querySelectorAll(".apps-filter").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".apps-filter").forEach((b) => b.classList.remove("active-filter"));
+        btn.classList.add("active-filter");
+        appsFilter = btn.dataset.filter || "all";
+        renderAppsTable();
+      });
+    });
+
+    appsSearchInput.addEventListener("input", renderAppsTable);
+
+    appsSelectAllBtn.addEventListener("click", () => {
+      getFilteredApps().forEach((app) => {
+        if (app.can_clean) selectedGhostIds.add(app.id);
+      });
+      resetAppsPreview();
+      renderAppsTable();
+    });
+
+    appsClearSelBtn.addEventListener("click", () => {
+      selectedGhostIds.clear();
+      resetAppsPreview();
+      renderAppsTable();
+    });
+
+    appsPreviewBtn.addEventListener("click", async () => {
+      const ids = [...selectedGhostIds];
+      if (ids.length === 0) return;
+      appsPreviewBtn.disabled = true;
+      setAppsMessage("warn", "Повторно проверяю выбранные ключи в реестре (ничего не удаляю)...");
+      try {
+        const res = await fetch("/api/apps/clean/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids }),
+        });
+        const data = await res.json();
+        const prev = data.preview || {};
+        if (!res.ok || !prev.ok) {
+          resetAppsPreview();
+          setAppsMessage("err", prev.error || data.error || "Проверка плана не пройдена");
+          return;
+        }
+        approvedPreviewIds = (prev.approved || []).map((x) => x.id);
+        appsPreviewTbody.innerHTML = "";
+        (prev.approved || []).forEach((item) => {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = item.name;
+          const td2 = document.createElement("td");
+          td2.className = "sub-cell";
+          td2.textContent = item.full_reg_path;
+          const td3 = document.createElement("td");
+          td3.textContent = item.requires_uac ? "UAC (HKLM)" : "HKCU";
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          tr.appendChild(td3);
+          appsPreviewTbody.appendChild(tr);
+        });
+        appsPreviewTitle.textContent = `План проверен: ${prev.approved_count} записей готовы к бэкапу .reg и удалению`;
+        appsPreviewWrap.style.display = "block";
+        appsExecuteBtn.disabled = approvedPreviewIds.length === 0;
+        setAppsMessage("warn", prev.message);
+      } catch (err) {
+        setAppsMessage("err", "Ошибка проверки плана: " + err.message);
+      } finally {
+        appsPreviewBtn.disabled = selectedGhostIds.size === 0;
+      }
+    });
+
+    appsExecuteBtn.addEventListener("click", async () => {
+      if (approvedPreviewIds.length === 0) return;
+      appsExecuteBtn.disabled = true;
+      appsPreviewBtn.disabled = true;
+      setAppsMessage("warn", "Создаю .reg-бэкапы и выполняю очистку... Если появится окно Windows UAC — подтвердите его.");
+      try {
+        const res = await fetch("/api/apps/clean/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: approvedPreviewIds }),
+        });
+        const data = await res.json();
+        const result = data.result || {};
+        if (data.audit) renderAppsAudit(data.audit);
+        if (!res.ok || !result.ok) {
+          setAppsMessage(result.cancelled ? "warn" : "err", result.error || data.error || "Ошибка очистки");
+        } else {
+          selectedGhostIds.clear();
+          resetAppsPreview();
+          renderAppsTable();
+          setAppsMessage("ok", result.message);
+        }
+      } catch (err) {
+        setAppsMessage("err", "Ошибка выполнения очистки: " + err.message);
+      } finally {
+        appsPreviewBtn.disabled = selectedGhostIds.size === 0;
+      }
+    });
+
+    appsAdviceBtn.addEventListener("click", async () => {
+      appsAdviceBtn.disabled = true;
+      appsAdviceBox.style.display = "block";
+      appsAdviceBox.textContent = "Анализирую список приложений через локальную модель...";
+      try {
+        const res = await fetch("/api/apps/advice", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audit: lastAppsAudit }),
+        });
+        const data = await res.json();
+        appsAdviceBox.textContent = `[${data.source}] Советы по приложениям:\n\n${data.advice || data.error}`;
+      } catch (err) {
+        appsAdviceBox.textContent = "Ошибка получения советов: " + err.message;
+      } finally {
+        appsAdviceBtn.disabled = false;
+      }
+    });
+
+    appsBackupsBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/apps/backups/open", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) setAppsMessage("err", data.error || "Не удалось открыть папку бэкапов");
+        else setAppsMessage("ok", data.message);
+      } catch (err) {
+        setAppsMessage("err", "Ошибка: " + err.message);
+      }
+    });
+
+    addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.2. Можешь общаться в чате или открыть вкладки «ПК и сортировка» и «Приложения» сверху.");
     loadMemory();
   </script>
 </body>
