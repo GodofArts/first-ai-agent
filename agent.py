@@ -9,6 +9,7 @@ import apps_audit
 import memory_store
 import organizer
 import pc_diag
+import rag_store
 import tools
 from tools import (
     BASE_DIR,
@@ -54,6 +55,7 @@ BASE_SYSTEM_PROMPT = (
     '- "forget": удалить факт из памяти по номеру или слову. В arg передай номер или слово.\n'
     '- "recall": показать список долговременной памяти. В arg передай "".\n'
     '- "search_history": поиск по прошлым чатам и долговременной памяти (строго только чтение). В arg передай ключевое слово (например "South Park" или "Bannerlord").\n'
+    '- "search_docs": поиск по локальной базе знаний (RAG: проиндексированные заметки, планы, README, Word .docx, код — строго только чтение). В arg передай поисковый запрос (например "Уровень 5" или "приватность данных").\n'
     '- "done": все нужные данные уже собраны инструментами, можно отвечать пользователю. В arg передай "".\n'
     '- "answer": простой разговорный вопрос, где инструменты НЕ нужны. В arg напиши краткий ответ на русском.'
 )
@@ -82,6 +84,15 @@ APPS_ADVICE_SYSTEM_PROMPT = (
     "ЖЕЛЕЗНЫЕ ПРАВИЛА: никогда не советуй удалять Windows Defender, SecurityHealth, драйверы (NVIDIA/AMD/Intel/Realtek/MSI), "
     "Visual C++, .NET, WebView2, AdGuard, Python, Git, Ollama и системные компоненты Windows. "
     "Опирайся строго на факты из отчёта, ничего не выдумывай."
+)
+
+RAG_STRICT_SYSTEM_PROMPT = (
+    "Ты точный ассистент по локальной базе знаний пользователя (режим RAG). "
+    "Отвечай на русском языке СТРОГО на основе переданных фрагментов документов. "
+    "ЖЕЛЕЗНЫЕ ПРАВИЛА:\n"
+    "1. Обязательно указывай ссылки на источники прямо в тексте ответа в формате [файл:строки], как они даны во фрагментах.\n"
+    "2. Никогда не выдумывай факты, пути, команды или цифры, которых нет в переданных фрагментах.\n"
+    "3. Если в переданных фрагментах нет ответа на вопрос пользователя — честно напиши, что в проиндексированных документах этого нет."
 )
 
 
@@ -137,6 +148,12 @@ def tool_search_history(query: str = "") -> str:
     return memory_store.format_search_history_text(res)
 
 
+def tool_search_docs(query: str = "") -> str:
+    db_path, legacy = _db_paths()
+    res = rag_store.search_docs(query, limit=5, db_path=db_path, legacy_json=legacy)
+    return rag_store.format_search_docs_text(res)
+
+
 def tool_perf(_: str = "") -> str:
     snapshot = pc_diag.collect_diagnostics()
     return pc_diag.format_diagnostics_text(snapshot)
@@ -176,6 +193,7 @@ TOOLS = {
     "forget": tool_forget,
     "recall": tool_recall,
     "search_history": tool_search_history,
+    "search_docs": tool_search_docs,
 }
 
 # Строгая JSON Schema для Structured Output в Ollama (GBNF-грамматика на уровне llama.cpp)
@@ -282,6 +300,35 @@ def choose_action_rules(user_text: str) -> tuple[str, str]:
             ),
         )
         return "search_history", query
+    if any(
+        word in text
+        for word in (
+            "в базе знаний",
+            "база знаний",
+            "по документам",
+            "в моих документах",
+            "в документах",
+            "в моих заметках",
+            "в заметках",
+            "найди в документах",
+            "поищи в документах",
+        )
+    ):
+        query = _extract_after_keyword(
+            user_text,
+            (
+                "найди в документах",
+                "поищи в документах",
+                "в моих документах",
+                "в документах",
+                "по документам",
+                "в базе знаний",
+                "база знаний",
+                "в моих заметках",
+                "в заметках",
+            ),
+        )
+        return "search_docs", query or user_text.strip()
     if any(word in text for word in ("память", "помнишь")):
         return "recall", ""
     if any(word in text for word in ("откати сортировк", "отмени сортировк", "undo")):
@@ -512,11 +559,117 @@ def _fallback_reply(steps: list[dict[str, object]]) -> str:
     return "\n".join(f"Шаг {s['step']} ({s['action']}): {s['observation']}" for s in steps)
 
 
-def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> dict[str, object]:
+def _extract_rag_sources(rag_res: dict[str, object]) -> list[dict[str, object]]:
+    items = rag_res.get("results") if isinstance(rag_res.get("results"), list) else []
+    sources: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        sources.append(
+            {
+                "citation": str(item.get("citation", "")),
+                "rel_path": str(item.get("rel_path", "")),
+                "file_path": str(item.get("file_path", "")),
+                "start_line": int(item.get("start_line", 0)),
+                "end_line": int(item.get("end_line", 0)),
+                "heading": str(item.get("heading", "")),
+                "score": float(item.get("score", 0.0)),
+                "match_type": str(item.get("match_type", "fts5")),
+            }
+        )
+    return sources
+
+
+def _fallback_rag_reply(rag_res: dict[str, object]) -> str:
+    items = rag_res.get("results") if isinstance(rag_res.get("results"), list) else []
+    if not items:
+        return rag_store.format_search_docs_text(rag_res)
+    lines = ["Найдены следующие фрагменты в базе знаний (Ollama недоступна — показаны прямые цитаты):"]
+    for item in items[:5]:
+        if not isinstance(item, dict):
+            continue
+        cite = str(item.get("citation", ""))
+        snippet = str(item.get("snippet", ""))
+        lines.append(f"- [{cite}] {snippet}")
+    return "\n".join(lines)
+
+
+def synthesize_rag_reply_llm(
+    user_text: str,
+    rag_res: dict[str, object],
+    history: list[dict[str, str]] | None = None,
+) -> str:
+    context_text = rag_store.format_search_docs_text(rag_res)
+    messages = [{"role": "system", "content": RAG_STRICT_SYSTEM_PROMPT}]
+    if history:
+        messages.extend(history[-MAX_HISTORY:])
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                f"Вопрос пользователя: {user_text}\n\n"
+                f"Фрагменты из локальной базы знаний:\n{context_text}\n\n"
+                "Ответь кратко и точно на русском строго по этим фрагментам, указывая источники [файл:строки]."
+            ),
+        }
+    )
+    reply = call_ollama(messages, json_mode=False, temperature=0.0, num_predict=450)
+    if not reply:
+        raise ValueError("Пустой ответ от LLM")
+    return reply
+
+
+def run_agent(
+    user_text: str,
+    history: list[dict[str, str]] | None = None,
+    *,
+    rag_only: bool = False,
+) -> dict[str, object]:
+    if rag_only:
+        db_path, legacy = _db_paths()
+        rag_res = rag_store.search_docs(user_text, limit=5, db_path=db_path, legacy_json=legacy)
+        observation = rag_store.format_search_docs_text(rag_res)
+        sources = _extract_rag_sources(rag_res)
+        steps = [
+            {
+                "step": 1,
+                "action": "search_docs",
+                "arg": user_text,
+                "observation": observation,
+            }
+        ]
+        if not sources:
+            source = "rag"
+            reply = observation
+        else:
+            try:
+                reply = synthesize_rag_reply_llm(user_text, rag_res, history=history)
+                source = "ollama"
+            except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+                reply = _fallback_rag_reply(rag_res)
+                source = "rules"
+
+        if history is not None:
+            history.append({"role": "user", "content": user_text})
+            history.append({"role": "assistant", "content": reply})
+            del history[:-MAX_HISTORY]
+
+        return {
+            "source": source,
+            "thought": "Строгий режим базы знаний (RAG) -> search_docs",
+            "action": "search_docs",
+            "observation": observation,
+            "reply": reply,
+            "steps": steps,
+            "sources": sources,
+            "rag_only": True,
+        }
+
     steps: list[dict[str, object]] = []
     seen_calls: set[tuple[str, str]] = set()
     source = "ollama"
     direct_reply: str | None = None
+    rag_sources: list[dict[str, object]] = []
 
     for step_num in range(1, MAX_STEPS + 1):
         action, arg, step_source = choose_action(user_text, history=history, steps=steps or None)
@@ -534,7 +687,13 @@ def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> di
             break
         seen_calls.add(call_key)
 
-        observation = TOOLS[action](arg)
+        if action == "search_docs":
+            db_path, legacy = _db_paths()
+            rag_res = rag_store.search_docs(arg, limit=5, db_path=db_path, legacy_json=legacy)
+            rag_sources = _extract_rag_sources(rag_res)
+            observation = rag_store.format_search_docs_text(rag_res)
+        else:
+            observation = TOOLS[action](arg)
         steps.append(
             {
                 "step": step_num,
@@ -582,6 +741,8 @@ def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> di
         "observation": last_observation,
         "reply": reply,
         "steps": steps,
+        "sources": rag_sources,
+        "rag_only": False,
     }
 
 
@@ -590,7 +751,7 @@ if __name__ == "__main__":
     cli_session = memory_store.create_session(source="cli", db_path=db_path, legacy_json=legacy)
     cli_session_id = int(cli_session["id"])
     chat_history: list[dict[str, str]] = []
-    print(f"Локальный ИИ-помощник v2.3 (SQLite-память + история чатов + диагностика ПК + {OLLAMA_MODEL}).")
+    print(f"Локальный ИИ-помощник v2.4 (Локальный RAG + SQLite-память + история чатов + диагностика ПК + {OLLAMA_MODEL}).")
     print("Введите 'выход' для завершения.\n")
     while True:
         query = input("Вы: ").strip()
