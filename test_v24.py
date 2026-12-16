@@ -201,6 +201,29 @@ class TestLocalRagV24(unittest.TestCase):
         res = rag_store.reindex_all(with_embeddings=False, db_path=self.db_path, legacy_json=None)
         self.assertTrue(res["ok"])
 
+    def test_scan_roots_add_delete_and_nested_dedupe(self) -> None:
+        with patch.object(rag_store, "CUSTOM_SCAN_ROOTS", None):
+            # Системная папка C:\Windows запрещена напрямую
+            bad_res = rag_store.add_scan_root(r"C:\Windows", db_path=self.db_path, legacy_json=None)
+            self.assertFalse(bad_res["ok"])
+
+            # Но можно добавить пользовательскую папку или корень диска C:\
+            ok_dir = rag_store.add_scan_root(str(self.docs_dir), label="Мои файлы", db_path=self.db_path, legacy_json=None)
+            self.assertTrue(ok_dir["ok"])
+            ok_c = rag_store.add_scan_root("C:\\", db_path=self.db_path, legacy_json=None)
+            self.assertTrue(ok_c["ok"])
+            self.assertIn("Весь диск", str(ok_c["root"]["label"]))
+
+            # Вложенные корни (C:\ и C:\dev) схлопываются до C:\ без двойного обхода
+            deduped = rag_store._dedupe_nested_roots(
+                [{"path": "C:\\"}, {"path": r"C:\dev"}, {"path": str(self.docs_dir)}]
+            )
+            self.assertEqual([d["path"] for d in deduped], ["C:\\"])
+
+            # Удаление зоны работает чисто
+            del_c = rag_store.delete_scan_root(int(ok_c["root"]["id"]), db_path=self.db_path, legacy_json=None)
+            self.assertTrue(del_c["ok"])
+
     def test_agent_search_docs_tool_and_strict_rag_only_mode(self) -> None:
         self.assertIn("search_docs", agent.TOOLS)
         self.assertIn("search_docs", agent.ROUTER_JSON_SCHEMA["properties"]["action"]["enum"])

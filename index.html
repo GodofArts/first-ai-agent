@@ -418,8 +418,13 @@
       <div id="rag-status-box" style="margin-bottom: 12px;"></div>
 
       <div class="table-wrap" style="margin-bottom: 14px;">
-        <h3>Зоны сканирования (как Проводник по твоим папкам)</h3>
-        <div id="rag-roots-list" class="btn-row"></div>
+        <h3>Зоны сканирования (диски и папки минус чёрный список)</h3>
+        <div id="rag-roots-list" class="btn-row" style="margin-bottom: 10px;"></div>
+        <div class="sort-controls" style="margin-bottom: 8px;">
+          <input id="rag-root-input" type="text" placeholder="Добавить любой диск (C:\, D:\) или папку с компьютера..." />
+          <button class="btn-ok" id="rag-add-root-btn" type="button">+ Добавить зону</button>
+        </div>
+        <div id="rag-drive-chips" class="btn-row"></div>
       </div>
 
       <div class="table-wrap" style="margin-bottom: 14px;">
@@ -508,6 +513,9 @@
     const ragKpiGrid = document.getElementById("rag-kpi-grid");
     const ragStatusBox = document.getElementById("rag-status-box");
     const ragRootsList = document.getElementById("rag-roots-list");
+    const ragRootInput = document.getElementById("rag-root-input");
+    const ragAddRootBtn = document.getElementById("rag-add-root-btn");
+    const ragDriveChips = document.getElementById("rag-drive-chips");
     const ragSysBlList = document.getElementById("rag-sys-bl-list");
     const ragBlInput = document.getElementById("rag-bl-input");
     const ragAddBlBtn = document.getElementById("rag-add-bl-btn");
@@ -1511,12 +1519,50 @@
       });
 
       ragRootsList.innerHTML = "";
-      roots.forEach((r) => {
-        const tag = document.createElement("span");
-        tag.className = "source-tag";
-        tag.textContent = `${r.label}: ${r.path}`;
-        ragRootsList.appendChild(tag);
-      });
+      if (roots.length === 0) {
+        const empty = document.createElement("span");
+        empty.className = "muted-note";
+        empty.style.margin = "0";
+        empty.textContent = "Зоны не выбраны — добавьте диск C:\\ или нужную папку ниже.";
+        ragRootsList.appendChild(empty);
+      } else {
+        roots.forEach((r) => {
+          const wrap = document.createElement("span");
+          wrap.className = "source-tag";
+          wrap.style.display = "inline-flex";
+          wrap.style.alignItems = "center";
+          wrap.style.gap = "6px";
+          const txt = document.createElement("span");
+          txt.textContent = `${r.label}: ${r.path}`;
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "mem-del";
+          del.title = "Убрать зону сканирования";
+          del.textContent = "×";
+          del.style.color = "#e2d4ff";
+          del.addEventListener("click", () => deleteRagRoot(r.id));
+          wrap.append(txt, del);
+          ragRootsList.appendChild(wrap);
+        });
+      }
+
+      ragDriveChips.innerHTML = "";
+      const drives = st.mounted_drives || [];
+      if (drives.length > 0) {
+        const lbl = document.createElement("span");
+        lbl.className = "muted-note";
+        lbl.style.margin = "0";
+        lbl.textContent = "Быстро добавить диск:";
+        ragDriveChips.appendChild(lbl);
+        drives.forEach((drv) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          btn.textContent = `+ Весь диск ${drv}`;
+          btn.addEventListener("click", () => addRagRoot(drv));
+          ragDriveChips.appendChild(btn);
+        });
+      }
 
       ragSysBlList.innerHTML = "";
       (st.system_blacklist || []).forEach((line) => {
@@ -1591,6 +1637,48 @@
         setRagMessage("err", "Нет связи с сервером: " + err.message);
       }
     }
+
+    async function addRagRoot(rawPath) {
+      const p = (rawPath || ragRootInput.value).trim();
+      if (!p) {
+        setRagMessage("warn", "Введите путь к диску (например C:\\) или папке.");
+        return;
+      }
+      ragAddRootBtn.disabled = true;
+      try {
+        const res = await fetch("/api/rag/roots/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: p }),
+        });
+        const data = await res.json();
+        if (data.status) renderRagStatus(data.status);
+        if (!res.ok) {
+          setRagMessage("err", (data.result && data.result.error) || data.error || "Не удалось добавить зону");
+        } else {
+          ragRootInput.value = "";
+          setRagMessage("ok", (data.result && data.result.message) || "Зона добавлена.");
+        }
+      } catch (err) {
+        setRagMessage("err", "Ошибка: " + err.message);
+      } finally {
+        ragAddRootBtn.disabled = false;
+      }
+    }
+
+    async function deleteRagRoot(rootId) {
+      const res = await fetch("/api/rag/roots/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: rootId }),
+      });
+      const data = await res.json();
+      if (data.status) renderRagStatus(data.status);
+      if (!res.ok) setRagMessage("err", (data.result && data.result.error) || data.error || "Ошибка удаления зоны");
+      else setRagMessage("ok", (data.result && data.result.message) || "Зона удалена.");
+    }
+
+    ragAddRootBtn.addEventListener("click", () => addRagRoot(""));
 
     async function deleteRagBlacklist(ruleId) {
       const res = await fetch("/api/rag/blacklist/delete", {

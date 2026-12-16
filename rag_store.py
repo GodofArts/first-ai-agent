@@ -96,12 +96,25 @@ SYSTEM_BLACKLIST_DIRS = {
     "my games",
     "ansel",
     "games",
+    "gog games",
+    "xboxgames",
     "steam",
     "steamapps",
     "epic games",
     "paradox interactive",
     "rockstar games",
     "electronic arts",
+    "amd",
+    "msi",
+    "intel",
+    "nvidia",
+    "python",
+    "$360section",
+    "360",
+    "onedrivetemp",
+    "inetpub",
+    "tor browser",
+    "crypto",
     "music",
     "videos",
     ".git",
@@ -221,30 +234,63 @@ def _get_ollama_base_url() -> str:
     return "http://127.0.0.1:11434"
 
 
-def get_scan_roots(scan_roots: list[Path] | None = None) -> list[dict[str, str]]:
-    if scan_roots is not None:
-        raw_roots = list(scan_roots)
-    elif CUSTOM_SCAN_ROOTS is not None:
-        raw_roots = list(CUSTOM_SCAN_ROOTS)
-    else:
-        raw_roots = [Path.home(), Path(r"C:\dev")]
+def _default_scan_roots() -> list[tuple[str, Path]]:
+    items: list[tuple[str, Path]] = []
+    home = Path.home()
+    if home.exists() and home.is_dir():
+        items.append(("Профиль пользователя", home))
+    dev_dir = Path(r"C:\dev")
+    if dev_dir.exists() and dev_dir.is_dir():
+        items.append(("dev", dev_dir))
+    return items
 
-    roots: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for p in raw_roots:
+
+def get_mounted_drives() -> list[str]:
+    drives: list[str] = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        p = Path(f"{letter}:\\")
         try:
-            resolved = p.resolve()
+            if p.exists() and p.is_dir():
+                drives.append(str(p))
         except OSError:
             continue
-        if not resolved.exists() or not resolved.is_dir():
-            continue
-        key = str(resolved).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        label = "Профиль пользователя" if resolved == Path.home().resolve() else resolved.name or str(resolved)
-        roots.append({"label": label, "path": str(resolved)})
-    return roots
+    return drives
+
+
+def get_scan_roots(
+    scan_roots: list[Path] | None = None,
+    *,
+    db_path: Path = memory_store.DEFAULT_DB_FILE,
+    legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    if scan_roots is not None or CUSTOM_SCAN_ROOTS is not None:
+        raw_roots = list(scan_roots) if scan_roots is not None else list(CUSTOM_SCAN_ROOTS or [])
+        roots: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for idx, p in enumerate(raw_roots, start=1):
+            try:
+                resolved = p.resolve()
+            except OSError:
+                continue
+            if not resolved.exists() or not resolved.is_dir():
+                continue
+            key = str(resolved).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            label = "Профиль пользователя" if resolved == Path.home().resolve() else resolved.name or str(resolved)
+            roots.append({"id": idx, "label": label, "path": str(resolved), "exists": True})
+        return roots
+
+    init_rag_db(db_path=db_path, legacy_json=legacy_json)
+    with memory_store._connect(db_path) as conn:
+        rows = conn.execute("SELECT id, path, label, added_at FROM rag_roots ORDER BY id ASC").fetchall()
+    out: list[dict[str, object]] = []
+    for r in rows:
+        item = dict(r)
+        item["exists"] = Path(str(item["path"])).is_dir()
+        out.append(item)
+    return out
 
 
 def init_rag_db(
@@ -255,6 +301,12 @@ def init_rag_db(
     with memory_store._connect(db_path) as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS rag_roots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                added_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS rag_blacklist (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 pattern TEXT NOT NULL UNIQUE,
@@ -295,6 +347,21 @@ def init_rag_db(
             );
             """
         )
+
+        # Один раз добавляем дефолтные зоны (Профиль + C:\dev), если ещё не были засеяны
+        seeded = conn.execute("SELECT value FROM meta WHERE key = 'rag_roots_seeded'").fetchone()
+        if seeded is None and CUSTOM_SCAN_ROOTS is None:
+            now = _now_str()
+            for label, p in _default_scan_roots():
+                try:
+                    resolved = str(p.resolve())
+                except OSError:
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO rag_roots (path, label, added_at) VALUES (?, ?, ?)",
+                    (resolved, label, now),
+                )
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('rag_roots_seeded', '1')")
 
         # Плавная миграция схемы, если БД была создана старой версией с folder_id вместо root_path
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(rag_files)").fetchall()}
@@ -338,6 +405,128 @@ def init_rag_db(
                 );
                 """
             )
+
+
+# ---------------------------------------------------------------------------
+# Управление зонами сканирования (можно добавить любую папку или целый диск C:\)
+# ---------------------------------------------------------------------------
+
+
+def add_scan_root(
+    raw_path: str,
+    *,
+    label: str = "",
+    db_path: Path = memory_store.DEFAULT_DB_FILE,
+    legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    cleaned = raw_path.strip().strip('"\' ')
+    if not cleaned:
+        return {"ok": False, "error": "Укажите путь к папке или диску (например C:\\ или D:\\Docs)."}
+    if len(cleaned) == 2 and cleaned[1] == ":":
+        cleaned = cleaned + "\\"
+    try:
+        resolved = Path(cleaned).expanduser().resolve()
+    except OSError as err:
+        return {"ok": False, "error": f"Некорректный путь: {err}"}
+
+    if not resolved.exists() or not resolved.is_dir():
+        return {"ok": False, "error": f"Папка или диск не найдены: {resolved}"}
+
+    # Не позволяем напрямую добавить системную папку из чёрного списка (но сам корень C:\ разрешён —
+    # при его обходе системные подпапки автоматически отфильтруются чёрным списком!)
+    parts_low = [p.lower() for p in resolved.parts]
+    direct_blocked = {"windows", "program files", "program files (x86)", "programdata", ".ssh", ".gnupg", ".aws", "project_clients", "reg_backups"}
+    if any(p in direct_blocked for p in parts_low):
+        return {"ok": False, "error": f"Системная или приватная папка ({resolved}) запрещена чёрным списком."}
+
+    init_rag_db(db_path=db_path, legacy_json=legacy_json)
+    path_str = str(resolved)
+    if label.strip():
+        clean_label = label.strip()
+    elif resolved == resolved.parent:
+        clean_label = f"Весь диск {path_str}"
+    elif resolved == Path.home().resolve():
+        clean_label = "Профиль пользователя"
+    else:
+        clean_label = resolved.name or path_str
+
+    now = _now_str()
+    with memory_store._connect(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id, path, label, added_at FROM rag_roots WHERE lower(path) = lower(?)",
+            (path_str,),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "ok": True,
+                "created": False,
+                "message": f"Зона уже добавлена: {existing['path']}",
+                "root": dict(existing),
+            }
+        cur = conn.execute(
+            "INSERT INTO rag_roots (path, label, added_at) VALUES (?, ?, ?)",
+            (path_str, clean_label, now),
+        )
+        rid = int(cur.lastrowid)
+        row = conn.execute("SELECT id, path, label, added_at FROM rag_roots WHERE id = ?", (rid,)).fetchone()
+    return {
+        "ok": True,
+        "created": True,
+        "message": f"Зона добавлена: {clean_label} ({path_str}). Нажмите «Обновить индекс».",
+        "root": dict(row),
+    }
+
+
+def delete_scan_root(
+    root_id: int,
+    *,
+    db_path: Path = memory_store.DEFAULT_DB_FILE,
+    legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_rag_db(db_path=db_path, legacy_json=legacy_json)
+    with memory_store._connect(db_path) as conn:
+        row = conn.execute("SELECT id, path, label FROM rag_roots WHERE id = ?", (root_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": "Зона сканирования не найдена."}
+        conn.execute("DELETE FROM rag_roots WHERE id = ?", (root_id,))
+        remaining = [str(r["path"]).lower().rstrip("\\/") for r in conn.execute("SELECT path FROM rag_roots").fetchall()]
+
+        # Удаляем из индекса файлы, которые больше не попадают ни в одну активную зону
+        purged = 0
+        for fr in conn.execute("SELECT id, path FROM rag_files").fetchall():
+            fp = str(fr["path"]).lower()
+            covered = any(
+                fp == rp or fp.startswith(rp + "\\") or (len(rp) == 2 and fp.startswith(rp + "\\"))
+                for rp in remaining
+            )
+            if not covered:
+                fid = int(fr["id"])
+                conn.execute("DELETE FROM rag_chunks_fts WHERE file_id = ?", (fid,))
+                conn.execute("DELETE FROM rag_files WHERE id = ?", (fid,))
+                purged += 1
+    extra = f" (убрано файлов из индекса: {purged})" if purged else ""
+    return {"ok": True, "message": f"Зона удалена: {row['path']}{extra}", "purged_files": purged}
+
+
+def _dedupe_nested_roots(roots: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Если одновременно указаны C:\\ и C:\\dev, оставляем C:\\, чтобы не обходить поддеревья дважды."""
+    sorted_roots = sorted(roots, key=lambda r: len(str(r["path"])))
+    kept: list[dict[str, object]] = []
+    kept_paths: list[Path] = []
+    for r in sorted_roots:
+        p = Path(str(r["path"]))
+        nested = False
+        for kp in kept_paths:
+            try:
+                p.relative_to(kp)
+                nested = True
+                break
+            except ValueError:
+                continue
+        if not nested:
+            kept.append(r)
+            kept_paths.append(p)
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -785,7 +974,7 @@ def reindex_all(
     started = time.perf_counter()
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
 
-    roots = get_scan_roots(scan_roots=scan_roots)
+    roots = _dedupe_nested_roots(get_scan_roots(scan_roots=scan_roots, db_path=db_path, legacy_json=legacy_json))
     user_rules = list_blacklist(db_path=db_path, legacy_json=legacy_json)
     embed_model = detect_ollama_embed_model() if with_embeddings else None
 
@@ -985,7 +1174,7 @@ def get_status(
     probe_ollama: bool = False,
 ) -> dict[str, object]:
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
-    roots = get_scan_roots()
+    roots = get_scan_roots(db_path=db_path, legacy_json=legacy_json)
     user_blacklist = list_blacklist(db_path=db_path, legacy_json=legacy_json)
 
     with memory_store._connect(db_path) as conn:
@@ -1016,8 +1205,9 @@ def get_status(
         search_mode = "FTS5 + русский"
 
     return {
-        "mode_label": "Профиль + C:\\dev (чёрный список)",
+        "mode_label": "Выбранные зоны / диски минус чёрный список",
         "scan_roots": roots,
+        "mounted_drives": get_mounted_drives(),
         "system_blacklist": get_system_blacklist_summary(),
         "user_blacklist": user_blacklist,
         "files_count": files_count,

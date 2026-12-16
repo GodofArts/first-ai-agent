@@ -303,6 +303,38 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_json(res, status=code)
             return
 
+        if self.path == "/api/rag/roots/add":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            root_path = str(data.get("path", "")).strip()
+            label = str(data.get("label", "")).strip()
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                res = rag_store.add_scan_root(root_path, label=label, db_path=db_path, legacy_json=legacy)
+                status = rag_store.get_status(db_path=db_path, legacy_json=legacy)
+            code = 200 if res.get("ok") else 400
+            self.send_json({"result": res, "status": status}, status=code)
+            return
+
+        if self.path == "/api/rag/roots/delete":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            raw_id = str(data.get("id", "")).strip()
+            if not raw_id.isdigit():
+                self.send_json({"error": "Укажите числовой id зоны"}, status=400)
+                return
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                res = rag_store.delete_scan_root(int(raw_id), db_path=db_path, legacy_json=legacy)
+                status = rag_store.get_status(db_path=db_path, legacy_json=legacy)
+            code = 200 if res.get("ok") else 404
+            self.send_json({"result": res, "status": status}, status=code)
+            return
+
         if self.path == "/api/rag/blacklist/add":
             data = self.read_json_body()
             if data is None:
