@@ -12,6 +12,7 @@ import apps_audit
 import memory_store
 import organizer
 import pc_diag
+import rag_store
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -96,6 +97,12 @@ class AgentHandler(BaseHTTPRequestHandler):
         if path == "/api/apps":
             audit = apps_audit.collect_apps_audit()
             self.send_json({"audit": audit})
+            return
+        if path == "/api/rag/status":
+            probe = qs.get("probe", ["0"])[0] == "1"
+            db_path, legacy = agent._db_paths()
+            status = rag_store.get_status(db_path=db_path, legacy_json=legacy, probe_ollama=probe)
+            self.send_json({"status": status})
             return
         self.send_json({"error": "Маршрут не найден"}, status=404)
 
@@ -296,6 +303,70 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_json(res, status=code)
             return
 
+        if self.path == "/api/rag/folders/add":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            folder_path = str(data.get("path", "")).strip()
+            label = str(data.get("label", "")).strip()
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                res = rag_store.add_folder(folder_path, label=label, db_path=db_path, legacy_json=legacy)
+                status = rag_store.get_status(db_path=db_path, legacy_json=legacy)
+            code = 200 if res.get("ok") else 400
+            self.send_json({"result": res, "status": status}, status=code)
+            return
+
+        if self.path == "/api/rag/folders/delete":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            raw_id = str(data.get("id", "")).strip()
+            if not raw_id.isdigit():
+                self.send_json({"error": "Укажите числовой id папки"}, status=400)
+                return
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                res = rag_store.delete_folder(int(raw_id), db_path=db_path, legacy_json=legacy)
+                status = rag_store.get_status(db_path=db_path, legacy_json=legacy)
+            code = 200 if res.get("ok") else 404
+            self.send_json({"result": res, "status": status}, status=code)
+            return
+
+        if self.path == "/api/rag/reindex":
+            data = self.read_json_body()
+            if data is None:
+                data = {}
+            with_embeddings = bool(data.get("with_embeddings", True))
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                res = rag_store.reindex_all(
+                    with_embeddings=with_embeddings, db_path=db_path, legacy_json=legacy
+                )
+                status = rag_store.get_status(db_path=db_path, legacy_json=legacy)
+            self.send_json({"result": res, "status": status})
+            return
+
+        if self.path == "/api/rag/search":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            query = str(data.get("query", "")).strip()
+            if not query:
+                self.send_json({"error": "Введите поисковый запрос для базы знаний"}, status=400)
+                return
+            try:
+                limit = max(1, min(int(data.get("limit", 6)), 20))
+            except (TypeError, ValueError):
+                limit = 6
+            db_path, legacy = agent._db_paths()
+            search_res = rag_store.search_docs(query, limit=limit, db_path=db_path, legacy_json=legacy)
+            self.send_json({"search": search_res})
+            return
+
         if self.path != "/api/chat":
             self.send_json({"error": "Маршрут не найден"}, status=404)
             return
@@ -309,6 +380,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "Пустое сообщение"}, status=400)
             return
         raw_sid = str(data.get("session_id", "")).strip()
+        rag_only = bool(data.get("rag_only", False))
         with CHAT_LOCK:
             db_path, legacy = agent._db_paths()
             session_id: int | None = None
@@ -323,7 +395,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             llm_history = memory_store.get_recent_llm_history(
                 session_id, limit=agent.MAX_HISTORY, db_path=db_path, legacy_json=legacy
             )
-            result = agent.run_agent(message, history=llm_history)
+            if rag_only:
+                result = agent.run_agent(message, history=llm_history, rag_only=True)
+            else:
+                result = agent.run_agent(message, history=llm_history)
             steps = result.get("steps")
             if isinstance(steps, list) and len(steps) > 1:
                 step_lines = [
@@ -362,7 +437,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), AgentHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"Веб-интерфейс Qwen Agent v2.3 запущен: {url}")
+    print(f"Веб-интерфейс Qwen Agent v2.4 запущен: {url}")
     print("Для остановки нажмите Ctrl+C в этом окне.")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

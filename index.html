@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Qwen Agent v2.3 — ПК-помощник</title>
+  <title>Qwen Agent v2.4 — ПК-помощник и База знаний</title>
   <style>
     :root {
       --bg: #0c0a18;
@@ -120,8 +120,40 @@
     }
     .mem-del:hover { color: var(--danger); }
 
-    /* Вкладка ПК и сортировка + Вкладка Приложения */
-    #tab-pc, #tab-apps { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
+    /* Вкладка ПК и сортировка + Вкладка Приложения + Вкладка База знаний */
+    #tab-pc, #tab-apps, #tab-rag { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
+    .rag-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 6px 20px; border-top: 1px solid rgba(42,36,72,0.7); background: rgba(17,14,32,0.85);
+      font-size: 12.5px; color: var(--muted); flex-wrap: wrap;
+    }
+    .rag-toggle-label {
+      display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none;
+      padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel);
+      color: var(--text); font-weight: 600; font-size: 12.5px;
+    }
+    .rag-toggle-label.active {
+      border-color: var(--accent); background: rgba(107,70,255,0.24); color: #efe7ff;
+    }
+    .sources-box {
+      margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--border);
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px;
+    }
+    .source-tag {
+      background: rgba(155,109,255,0.16); border: 1px solid rgba(155,109,255,0.45);
+      color: #e2d4ff; padding: 2px 8px; border-radius: 999px; font-family: Consolas, monospace;
+    }
+    .rag-hit {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 11px 13px; margin-bottom: 10px;
+    }
+    .rag-hit-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-bottom: 6px; font-size: 12.5px;
+    }
+    .rag-hit-text {
+      font-size: 13px; line-height: 1.5; white-space: pre-wrap; color: var(--text);
+    }
     .pill {
       display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
       border: 1px solid var(--border); white-space: nowrap;
@@ -196,6 +228,7 @@
     <div class="brand">✦ Qwen Agent <span class="badge" id="model-badge">qwen3.5:4b</span></div>
     <div class="tabs">
       <button class="tab-btn active" id="btn-tab-chat" type="button">Чат</button>
+      <button class="tab-btn" id="btn-tab-rag" type="button">База знаний</button>
       <button class="tab-btn" id="btn-tab-pc" type="button">ПК и сортировка</button>
       <button class="tab-btn" id="btn-tab-apps" type="button">Приложения</button>
     </div>
@@ -215,10 +248,17 @@
     <section class="chat-col">
       <div id="messages"></div>
       <div class="chips">
+        <button class="chip" type="button">Что в моих документах про Уровень 5 плана обучения?</button>
         <button class="chip" type="button">Проверь установленные приложения и найди игры-призраки</button>
         <button class="chip" type="button">Проверь производительность ПК и процессы</button>
         <button class="chip" type="button">Найди в истории, что мы обсуждали про South Park</button>
-        <button class="chip" type="button">Что ты помнишь обо мне?</button>
+      </div>
+      <div class="rag-bar">
+        <label class="rag-toggle-label" id="rag-toggle-label">
+          <input type="checkbox" id="rag-only-toggle" />
+          <span>Только по документам (RAG)</span>
+        </label>
+        <span id="rag-bar-hint">Когда включено — агент отвечает строго по твоим файлам со ссылками [файл:строки].</span>
       </div>
       <form class="chat-form" id="chat-form">
         <input id="prompt" type="text" placeholder="Напишите сообщение агенту..." autocomplete="off" required />
@@ -365,6 +405,62 @@
     </div>
   </section>
 
+  <section class="tab-view" id="tab-rag">
+    <div class="card">
+      <div class="card-head">
+        <h2>Локальная база знаний (RAG · SQLite FTS5 + опциональные эмбеддинги)</h2>
+        <div class="btn-row">
+          <button class="btn-sec" id="rag-refresh-btn" type="button">Обновить статус</button>
+          <button class="btn-primary" id="rag-reindex-btn" type="button">Обновить индекс</button>
+        </div>
+      </div>
+      <div class="kpi-grid" id="rag-kpi-grid"></div>
+      <div id="rag-status-box" style="margin-bottom: 12px;"></div>
+
+      <div class="sort-controls">
+        <input id="rag-folder-input" type="text" placeholder="Путь к папке (например C:\dev\Antigravity или Documents)..." />
+        <button class="btn-ok" id="rag-add-folder-btn" type="button">+ Добавить папку</button>
+      </div>
+      <div class="btn-row" id="rag-suggested-row" style="margin-bottom: 12px;"></div>
+
+      <div class="table-wrap" style="margin-bottom: 14px;">
+        <h3>Папки в белом списке</h3>
+        <table>
+          <thead><tr><th>Название</th><th>Путь</th><th>Файлов</th><th>Чанков</th><th>Обновлено</th><th></th></tr></thead>
+          <tbody id="rag-folders-tbody"><tr><td colspan="6">Откройте вкладку для загрузки...</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="muted-note">
+        Приватность и форматы: индексируются только текстовые файлы, заметки (.md, .txt), Word (.docx) и код (.py, .sql, .json и др.). Формат .pdf подхватится сам при установке pypdf. Никогда не индексируются .env, ключи (.pem, .key, id_rsa, .ssh), базы данных (.db, .sqlite), клиентские таблицы (.xlsx, .xls, .csv, project_clients), reg_backups, .git, .venv и системные папки Windows.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Тестовый поиск по проиндексированным документам</h2>
+      </div>
+      <div class="sort-controls">
+        <input id="rag-search-input" type="text" placeholder="Например: Уровень 5, приватность данных, git push, RTX 4050..." />
+        <button class="btn-primary" id="rag-search-btn" type="button">Найти фрагменты</button>
+      </div>
+      <div id="rag-search-meta" class="muted-note" style="margin: 0 0 10px;"></div>
+      <div id="rag-search-results"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Недавно проиндексированные файлы</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Файл</th><th>Папка</th><th>Формат</th><th>Чанков</th><th>Индексация</th></tr></thead>
+          <tbody id="rag-recent-tbody"><tr><td colspan="5">Нажмите «Обновить индекс», чтобы проиндексировать выбранные папки.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <script>
     const messagesEl = document.getElementById("messages");
     const memoryEl = document.getElementById("memory-list");
@@ -384,11 +480,29 @@
     let currentSessionId = null;
 
     const btnTabChat = document.getElementById("btn-tab-chat");
+    const btnTabRag = document.getElementById("btn-tab-rag");
     const btnTabPc = document.getElementById("btn-tab-pc");
     const btnTabApps = document.getElementById("btn-tab-apps");
     const tabChat = document.getElementById("tab-chat");
+    const tabRag = document.getElementById("tab-rag");
     const tabPc = document.getElementById("tab-pc");
     const tabApps = document.getElementById("tab-apps");
+
+    const ragOnlyToggle = document.getElementById("rag-only-toggle");
+    const ragToggleLabel = document.getElementById("rag-toggle-label");
+    const ragKpiGrid = document.getElementById("rag-kpi-grid");
+    const ragStatusBox = document.getElementById("rag-status-box");
+    const ragFolderInput = document.getElementById("rag-folder-input");
+    const ragAddFolderBtn = document.getElementById("rag-add-folder-btn");
+    const ragSuggestedRow = document.getElementById("rag-suggested-row");
+    const ragFoldersTbody = document.getElementById("rag-folders-tbody");
+    const ragRecentTbody = document.getElementById("rag-recent-tbody");
+    const ragRefreshBtn = document.getElementById("rag-refresh-btn");
+    const ragReindexBtn = document.getElementById("rag-reindex-btn");
+    const ragSearchInput = document.getElementById("rag-search-input");
+    const ragSearchBtn = document.getElementById("rag-search-btn");
+    const ragSearchMeta = document.getElementById("rag-search-meta");
+    const ragSearchResults = document.getElementById("rag-search-results");
 
     const kpiGrid = document.getElementById("kpi-grid");
     const diagAlerts = document.getElementById("diag-alerts");
@@ -428,6 +542,7 @@
 
     let lastSnapshot = null;
     let pcLoadedOnce = false;
+    let ragLoadedOnce = false;
     let lastAppsAudit = null;
     let appsLoadedOnce = false;
     let appsFilter = "ghost";
@@ -436,14 +551,21 @@
 
     function switchTab(name) {
       const isChat = name === "chat";
+      const isRag = name === "rag";
       const isPc = name === "pc";
       const isApps = name === "apps";
       btnTabChat.classList.toggle("active", isChat);
+      btnTabRag.classList.toggle("active", isRag);
       btnTabPc.classList.toggle("active", isPc);
       btnTabApps.classList.toggle("active", isApps);
       tabChat.classList.toggle("active", isChat);
+      tabRag.classList.toggle("active", isRag);
       tabPc.classList.toggle("active", isPc);
       tabApps.classList.toggle("active", isApps);
+      if (isRag && !ragLoadedOnce) {
+        ragLoadedOnce = true;
+        loadRagStatus(true);
+      }
       if (isPc && !pcLoadedOnce) {
         pcLoadedOnce = true;
         loadDiagnostics();
@@ -454,13 +576,34 @@
       }
     }
     btnTabChat.addEventListener("click", () => switchTab("chat"));
+    btnTabRag.addEventListener("click", () => switchTab("rag"));
     btnTabPc.addEventListener("click", () => switchTab("pc"));
     btnTabApps.addEventListener("click", () => switchTab("apps"));
 
-    function addMsg(role, text, trace = "") {
+    ragOnlyToggle.addEventListener("change", () => {
+      ragToggleLabel.classList.toggle("active", ragOnlyToggle.checked);
+    });
+
+    function addMsg(role, text, trace = "", sources = []) {
       const box = document.createElement("div");
       box.className = "msg " + role;
       box.textContent = text;
+      if (Array.isArray(sources) && sources.length > 0) {
+        const sBox = document.createElement("div");
+        sBox.className = "sources-box";
+        const lbl = document.createElement("span");
+        lbl.style.color = "var(--muted)";
+        lbl.textContent = "Источники:";
+        sBox.appendChild(lbl);
+        sources.forEach((src) => {
+          const tag = document.createElement("span");
+          tag.className = "source-tag";
+          tag.title = src.file_path || src.citation || "";
+          tag.textContent = src.citation || src.rel_path || "";
+          sBox.appendChild(tag);
+        });
+        box.appendChild(sBox);
+      }
       if (trace) {
         const meta = document.createElement("div");
         meta.className = "trace";
@@ -636,7 +779,11 @@
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text, session_id: currentSessionId }),
+          body: JSON.stringify({
+            message: text,
+            session_id: currentSessionId,
+            rag_only: ragOnlyToggle.checked,
+          }),
         });
         const data = await res.json();
         pending.remove();
@@ -645,7 +792,7 @@
         } else {
           if (data.session_id) currentSessionId = data.session_id;
           let trace = data.trace || `[${data.source}] ${data.thought} -> ${data.action} -> ${data.observation}`;
-          addMsg("bot", data.reply, trace);
+          addMsg("bot", data.reply, trace, data.sources || []);
           if (data.facts) renderMemory(data.facts);
           if (data.sessions) renderSessions(data.sessions);
         }
@@ -1314,13 +1461,282 @@
       }
     });
 
+    /* ----- Вкладка «База знаний (RAG)» ----- */
+
+    function setRagMessage(kind, text) {
+      ragStatusBox.innerHTML = "";
+      if (!text) return;
+      const div = document.createElement("div");
+      div.className = kind === "ok" ? "alert-ok" : (kind === "err" ? "alert-err" : "alert-item");
+      div.textContent = text;
+      ragStatusBox.appendChild(div);
+    }
+
+    function renderRagStatus(st) {
+      if (!st) return;
+      ragKpiGrid.innerHTML = "";
+      const kpis = [
+        { label: "Папок в базе", val: `${st.folders_count || 0}`, sub: "Белый список" },
+        { label: "Файлов в индексе", val: `${st.files_count || 0}`, sub: st.last_indexed_at ? `Обновлено: ${st.last_indexed_at}` : "Ещё не индексировано" },
+        { label: "Фрагментов (чанков)", val: `${st.chunks_count || 0}`, sub: st.embedded_chunks > 0 ? `С векторами: ${st.embedded_chunks}` : "Полнотекстовый FTS5" },
+        { label: "Режим поиска", val: st.search_mode || "FTS5 + русский", sub: st.embed_model ? `Ollama: ${st.embed_model}` : "Опц.: ollama pull bge-m3" },
+        { label: "Поддержка PDF", val: st.pdf_available ? "Доступна (pypdf)" : "Опционально", sub: st.pdf_available ? "PDF индексируются" : "Word .docx и текст работают сразу" },
+      ];
+      kpis.forEach((k) => {
+        const card = document.createElement("div");
+        card.className = "kpi";
+        card.innerHTML = `<div class="k-label"></div><div class="k-val"></div><div class="k-sub"></div>`;
+        card.querySelector(".k-label").textContent = k.label;
+        card.querySelector(".k-val").textContent = k.val;
+        card.querySelector(".k-sub").textContent = k.sub;
+        ragKpiGrid.appendChild(card);
+      });
+
+      ragSuggestedRow.innerHTML = "";
+      const sug = st.suggested_folders || [];
+      if (sug.length > 0) {
+        const lbl = document.createElement("span");
+        lbl.className = "muted-note";
+        lbl.style.margin = "0";
+        lbl.textContent = "Быстрый выбор:";
+        ragSuggestedRow.appendChild(lbl);
+        sug.forEach((item) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          btn.textContent = `+ ${item.label}`;
+          btn.title = item.path;
+          btn.addEventListener("click", () => {
+            ragFolderInput.value = item.path;
+          });
+          ragSuggestedRow.appendChild(btn);
+        });
+      }
+
+      ragFoldersTbody.innerHTML = "";
+      const folders = st.folders || [];
+      if (folders.length === 0) {
+        ragFoldersTbody.innerHTML = `<tr><td colspan="6">Папок пока нет. Добавьте папку выше (например C:\\dev\\Antigravity).</td></tr>`;
+      } else {
+        folders.forEach((f) => {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = f.label || f.path;
+          const td2 = document.createElement("td");
+          td2.className = "sub-cell";
+          td2.textContent = f.path + (f.exists ? "" : " (папка не найдена)");
+          const td3 = document.createElement("td");
+          td3.textContent = String(f.file_count || 0);
+          const td4 = document.createElement("td");
+          td4.textContent = String(f.chunk_count || 0);
+          const td5 = document.createElement("td");
+          td5.className = "sub-cell";
+          td5.textContent = f.last_indexed_at || "—";
+          const td6 = document.createElement("td");
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn-sec";
+          delBtn.style.padding = "3px 9px";
+          delBtn.style.fontSize = "12px";
+          delBtn.textContent = "Убрать";
+          delBtn.addEventListener("click", () => deleteRagFolder(f.id));
+          td6.appendChild(delBtn);
+          tr.append(td1, td2, td3, td4, td5, td6);
+          ragFoldersTbody.appendChild(tr);
+        });
+      }
+
+      ragRecentTbody.innerHTML = "";
+      const recent = st.recent_files || [];
+      if (recent.length === 0) {
+        ragRecentTbody.innerHTML = `<tr><td colspan="5">Индекс пуст. Нажмите «Обновить индекс» выше.</td></tr>`;
+      } else {
+        recent.forEach((rf) => {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = rf.rel_path;
+          td1.title = rf.path;
+          const td2 = document.createElement("td");
+          td2.className = "sub-cell";
+          td2.textContent = rf.folder_label || "";
+          const td3 = document.createElement("td");
+          td3.textContent = rf.ext || "";
+          const td4 = document.createElement("td");
+          td4.textContent = String(rf.chunk_count || 0);
+          const td5 = document.createElement("td");
+          td5.className = "sub-cell";
+          td5.textContent = rf.indexed_at || "";
+          tr.append(td1, td2, td3, td4, td5);
+          ragRecentTbody.appendChild(tr);
+        });
+      }
+    }
+
+    async function loadRagStatus(probe = false) {
+      try {
+        const res = await fetch(probe ? "/api/rag/status?probe=1" : "/api/rag/status");
+        const data = await res.json();
+        if (!res.ok || !data.status) {
+          setRagMessage("err", data.error || "Не удалось загрузить статус базы знаний");
+          return;
+        }
+        renderRagStatus(data.status);
+      } catch (err) {
+        setRagMessage("err", "Нет связи с сервером: " + err.message);
+      }
+    }
+
+    async function deleteRagFolder(folderId) {
+      const res = await fetch("/api/rag/folders/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: folderId }),
+      });
+      const data = await res.json();
+      if (data.status) renderRagStatus(data.status);
+      if (!res.ok) setRagMessage("err", (data.result && data.result.error) || data.error || "Ошибка удаления");
+      else setRagMessage("ok", (data.result && data.result.message) || "Папка удалена.");
+    }
+
+    ragAddFolderBtn.addEventListener("click", async () => {
+      const pathVal = ragFolderInput.value.trim();
+      if (!pathVal) {
+        setRagMessage("warn", "Введите путь к папке или выберите быстрый чип ниже.");
+        return;
+      }
+      ragAddFolderBtn.disabled = true;
+      try {
+        const res = await fetch("/api/rag/folders/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: pathVal }),
+        });
+        const data = await res.json();
+        if (data.status) renderRagStatus(data.status);
+        if (!res.ok) {
+          setRagMessage("err", (data.result && data.result.error) || data.error || "Не удалось добавить папку");
+        } else {
+          ragFolderInput.value = "";
+          setRagMessage("ok", (data.result && data.result.message) || "Папка добавлена. Нажмите «Обновить индекс».");
+        }
+      } catch (err) {
+        setRagMessage("err", "Ошибка: " + err.message);
+      } finally {
+        ragAddFolderBtn.disabled = false;
+      }
+    });
+
+    ragRefreshBtn.addEventListener("click", () => loadRagStatus(true));
+
+    ragReindexBtn.addEventListener("click", async () => {
+      ragReindexBtn.disabled = true;
+      ragReindexBtn.textContent = "Индексирую...";
+      setRagMessage("warn", "Идёт инкрементальная индексация документов (секреты и бинарники автоматически пропускаются)...");
+      try {
+        const res = await fetch("/api/rag/reindex", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ with_embeddings: true }),
+        });
+        const data = await res.json();
+        if (data.status) renderRagStatus(data.status);
+        const r = data.result || {};
+        if (!res.ok || !r.ok) {
+          setRagMessage("err", data.error || "Ошибка индексации");
+        } else {
+          let msg = `Готово за ${r.duration_sec} сек: проиндексировано ${r.indexed}, без изменений ${r.unchanged}, удалено ${r.removed}. Всего в базе: ${r.files_total} файлов (${r.chunks_total} чанков). Режим: ${r.search_mode}.`;
+          if (r.skipped_secret > 0) msg += ` Защищено/пропущено секретных и БД-файлов: ${r.skipped_secret}.`;
+          if (r.skipped_pdf > 0) msg += ` Пропущено PDF (установите pypdf для их чтения): ${r.skipped_pdf}.`;
+          setRagMessage("ok", msg);
+        }
+      } catch (err) {
+        setRagMessage("err", "Ошибка индексации: " + err.message);
+      } finally {
+        ragReindexBtn.disabled = false;
+        ragReindexBtn.textContent = "Обновить индекс";
+      }
+    });
+
+    async function runRagTestSearch() {
+      const q = ragSearchInput.value.trim();
+      if (!q) return;
+      ragSearchBtn.disabled = true;
+      ragSearchMeta.textContent = "Ищу по базе знаний...";
+      ragSearchResults.innerHTML = "";
+      try {
+        const res = await fetch("/api/rag/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: q, limit: 8 }),
+        });
+        const data = await res.json();
+        const s = data.search || {};
+        const items = s.results || [];
+        if (!res.ok) {
+          ragSearchMeta.textContent = data.error || "Ошибка поиска";
+          return;
+        }
+        if (s.total_chunks === 0) {
+          ragSearchMeta.textContent = "База знаний пока пуста. Нажмите «Обновить индекс» выше.";
+          return;
+        }
+        const modeTxt = s.mode === "hybrid" ? `гибрид (FTS5 + ${s.embed_model})` : "FTS5 + русский";
+        ragSearchMeta.textContent = `Найдено: ${items.length} фрагм. (всего в индексе: ${s.total_chunks}, режим: ${modeTxt})`;
+        if (items.length === 0) {
+          ragSearchResults.innerHTML = `<div class="muted-note">Совпадений не найдено. Попробуйте другие ключевые слова.</div>`;
+          return;
+        }
+        items.forEach((item) => {
+          const card = document.createElement("div");
+          card.className = "rag-hit";
+          const head = document.createElement("div");
+          head.className = "rag-hit-head";
+          const left = document.createElement("div");
+          const cite = document.createElement("span");
+          cite.className = "source-tag";
+          cite.textContent = item.citation;
+          cite.title = item.file_path;
+          left.appendChild(cite);
+          if (item.heading) {
+            const hSpan = document.createElement("span");
+            hSpan.style.marginLeft = "8px";
+            hSpan.style.color = "var(--muted)";
+            hSpan.textContent = `§ ${item.heading}`;
+            left.appendChild(hSpan);
+          }
+          const right = document.createElement("span");
+          right.className = "pill pill-ok";
+          right.textContent = `${item.match_type} · ${item.score}`;
+          head.append(left, right);
+
+          const body = document.createElement("div");
+          body.className = "rag-hit-text";
+          body.textContent = item.snippet || item.content;
+          card.append(head, body);
+          ragSearchResults.appendChild(card);
+        });
+      } catch (err) {
+        ragSearchMeta.textContent = "Ошибка поиска: " + err.message;
+      } finally {
+        ragSearchBtn.disabled = false;
+      }
+    }
+
+    ragSearchBtn.addEventListener("click", runRagTestSearch);
+    ragSearchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runRagTestSearch();
+      }
+    });
+
     async function initApp() {
       await loadMemory();
       const sessions = await loadSessions();
       if (sessions.length > 0) {
         await openSession(sessions[0].id);
       } else {
-        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.3. Все чаты и память теперь сохраняются в локальной базе SQLite.");
+        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.4. Включи галочку «Только по документам (RAG)» или открой вкладку «База знаний» для поиска по своим файлам.");
       }
     }
     initApp();
