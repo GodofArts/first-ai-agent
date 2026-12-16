@@ -2,12 +2,14 @@ import json
 import sys
 import threading
 import traceback
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import agent
 import apps_audit
+import memory_store
 import organizer
 import pc_diag
 
@@ -44,7 +46,11 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_json({"error": f"Внутренняя ошибка сервера: {type(err).__name__}: {err}"}, status=500)
 
     def _handle_get(self) -> None:
-        if self.path in ("/", "/index.html"):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
             html = HTML_FILE.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -52,15 +58,42 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(html)
             return
-        if self.path == "/api/memory":
-            self.send_json({"model": agent.OLLAMA_MODEL, "memory": agent.load_memory()})
+        if path == "/api/memory":
+            self.send_json(
+                {
+                    "model": agent.OLLAMA_MODEL,
+                    "memory": agent.load_memory(),
+                    "facts": agent.load_facts(),
+                    "categories": list(memory_store.CATEGORIES),
+                }
+            )
             return
-        if self.path == "/api/diagnostics":
+        if path == "/api/sessions":
+            q = qs.get("q", [""])[0]
+            db_path, legacy = agent._db_paths()
+            sessions = memory_store.list_sessions(query=q, db_path=db_path, legacy_json=legacy)
+            self.send_json({"sessions": sessions})
+            return
+        if path.startswith("/api/sessions/"):
+            raw_id = path[len("/api/sessions/"):].strip("/")
+            if not raw_id.isdigit():
+                self.send_json({"error": "Некорректный ID сессии"}, status=400)
+                return
+            sid = int(raw_id)
+            db_path, legacy = agent._db_paths()
+            sess = memory_store.get_session(sid, db_path=db_path, legacy_json=legacy)
+            if sess is None:
+                self.send_json({"error": "Чат не найден"}, status=404)
+                return
+            msgs = memory_store.get_session_messages(sid, db_path=db_path, legacy_json=legacy)
+            self.send_json({"session": sess, "messages": msgs})
+            return
+        if path == "/api/diagnostics":
             snapshot = pc_diag.collect_diagnostics()
             status = organizer.get_sort_status()
             self.send_json({"diagnostics": snapshot, "sort_status": status})
             return
-        if self.path == "/api/apps":
+        if path == "/api/apps":
             audit = apps_audit.collect_apps_audit()
             self.send_json({"audit": audit})
             return
@@ -77,7 +110,69 @@ class AgentHandler(BaseHTTPRequestHandler):
         if self.path == "/api/clear":
             with CHAT_LOCK:
                 CHAT_HISTORY.clear()
-            self.send_json({"ok": True})
+                db_path, legacy = agent._db_paths()
+                sess = memory_store.create_session(source="web", db_path=db_path, legacy_json=legacy)
+                sessions = memory_store.list_sessions(db_path=db_path, legacy_json=legacy)
+            self.send_json({"ok": True, "session": sess, "sessions": sessions})
+            return
+
+        if self.path == "/api/sessions":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            title = str(data.get("title", "")).strip() or memory_store.DEFAULT_SESSION_TITLE
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                sess = memory_store.create_session(title=title, source="web", db_path=db_path, legacy_json=legacy)
+                sessions = memory_store.list_sessions(db_path=db_path, legacy_json=legacy)
+            self.send_json({"ok": True, "session": sess, "sessions": sessions})
+            return
+
+        if self.path == "/api/sessions/delete":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            raw_id = str(data.get("id", "")).strip()
+            if not raw_id.isdigit():
+                self.send_json({"error": "Укажите числовой id чата"}, status=400)
+                return
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                deleted = memory_store.delete_session(int(raw_id), db_path=db_path, legacy_json=legacy)
+                sessions = memory_store.list_sessions(db_path=db_path, legacy_json=legacy)
+            if not deleted:
+                self.send_json({"error": "Чат не найден", "sessions": sessions}, status=404)
+                return
+            self.send_json({"ok": True, "sessions": sessions})
+            return
+
+        if self.path == "/api/memory/add":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            content = str(data.get("content", "")).strip()
+            category = str(data.get("category", "")).strip() or None
+            if not content:
+                self.send_json({"error": "Введите текст факта для сохранения"}, status=400)
+                return
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                fact, created, _ = memory_store.add_fact(
+                    content, category=category, db_path=db_path, legacy_json=legacy
+                )
+                facts = agent.load_facts()
+                memory = [str(f["content"]) for f in facts]
+            self.send_json({"ok": True, "fact": fact, "created": created, "facts": facts, "memory": memory})
+            return
+
+        if self.path == "/api/memory/laptop-profile":
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                res = memory_store.refresh_laptop_profile(db_path=db_path, legacy_json=legacy)
+            self.send_json(res)
             return
 
         if self.path == "/api/memory/delete":
@@ -85,18 +180,29 @@ class AgentHandler(BaseHTTPRequestHandler):
             if data is None:
                 self.send_json({"error": "Некорректный JSON"}, status=400)
                 return
-            target = ""
-            if "index" in data and str(data["index"]).strip():
-                target = str(data["index"]).strip()
-            elif "query" in data and str(data["query"]).strip():
-                target = str(data["query"]).strip()
-            if not target:
-                self.send_json({"error": "Укажите index или query для удаления"}, status=400)
-                return
             with CHAT_LOCK:
-                message = agent.tool_forget(target)
-                memory = agent.load_memory()
-            self.send_json({"ok": True, "message": message, "memory": memory})
+                db_path, legacy = agent._db_paths()
+                if "id" in data and str(data["id"]).strip().isdigit():
+                    ok, removed, rem = memory_store.delete_fact_by_id(
+                        int(str(data["id"]).strip()), db_path=db_path, legacy_json=legacy
+                    )
+                    if not ok:
+                        self.send_json({"error": "Факт не найден"}, status=404)
+                        return
+                    message = f"Удалил из памяти: {removed['content']}. Осталось фактов: {rem}."
+                else:
+                    target = ""
+                    if "index" in data and str(data["index"]).strip():
+                        target = str(data["index"]).strip()
+                    elif "query" in data and str(data["query"]).strip():
+                        target = str(data["query"]).strip()
+                    if not target:
+                        self.send_json({"error": "Укажите id, index или query для удаления"}, status=400)
+                        return
+                    message = agent.tool_forget(target)
+                facts = agent.load_facts()
+                memory = [str(f["content"]) for f in facts]
+            self.send_json({"ok": True, "message": message, "facts": facts, "memory": memory})
             return
 
         if self.path == "/api/diagnostics/advice":
@@ -202,9 +308,51 @@ class AgentHandler(BaseHTTPRequestHandler):
         if not message:
             self.send_json({"error": "Пустое сообщение"}, status=400)
             return
+        raw_sid = str(data.get("session_id", "")).strip()
         with CHAT_LOCK:
-            result = agent.run_agent(message, history=CHAT_HISTORY)
-        result["memory"] = agent.load_memory()
+            db_path, legacy = agent._db_paths()
+            session_id: int | None = None
+            if raw_sid.isdigit():
+                existing = memory_store.get_session(int(raw_sid), db_path=db_path, legacy_json=legacy)
+                if existing is not None:
+                    session_id = int(raw_sid)
+            if session_id is None:
+                created = memory_store.create_session(source="web", db_path=db_path, legacy_json=legacy)
+                session_id = int(created["id"])
+
+            llm_history = memory_store.get_recent_llm_history(
+                session_id, limit=agent.MAX_HISTORY, db_path=db_path, legacy_json=legacy
+            )
+            result = agent.run_agent(message, history=llm_history)
+            steps = result.get("steps")
+            if isinstance(steps, list) and len(steps) > 1:
+                step_lines = [
+                    f"Шаг {s['step']}: {s['action']}({json.dumps(s['arg'], ensure_ascii=False)}) -> {s['observation']}"
+                    for s in steps
+                ]
+                trace_text = f"[{result['source']}] {result['thought']}\n" + "\n".join(step_lines)
+            else:
+                trace_text = (
+                    f"[{result['source']}] {result['thought']} -> "
+                    f"{result['action']} -> {result['observation']}"
+                )
+            turn_info = memory_store.append_turn(
+                session_id,
+                message,
+                str(result.get("reply", "")),
+                trace=trace_text,
+                db_path=db_path,
+                legacy_json=legacy,
+            )
+            facts = agent.load_facts()
+            sessions = memory_store.list_sessions(db_path=db_path, legacy_json=legacy)
+
+        result["session_id"] = session_id
+        result["session_title"] = turn_info["title"]
+        result["trace"] = trace_text
+        result["sessions"] = sessions
+        result["facts"] = facts
+        result["memory"] = [str(f["content"]) for f in facts]
         self.send_json(result)
 
     def log_message(self, format: str, *args: object) -> None:
@@ -214,7 +362,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), AgentHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"Веб-интерфейс Qwen Agent v2.2 запущен: {url}")
+    print(f"Веб-интерфейс Qwen Agent v2.3 запущен: {url}")
     print("Для остановки нажмите Ctrl+C в этом окне.")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

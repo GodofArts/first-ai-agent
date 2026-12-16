@@ -208,6 +208,54 @@ class TestWebInterface(unittest.TestCase):
             self.assertEqual(st_ex, 200)
             self.assertEqual(d_ex["result"]["deleted_count"], 1)
 
+    @patch("agent.run_agent")
+    def test_sessions_and_categorized_memory_endpoints(self, mock_run: object) -> None:
+        mock_run.return_value = {
+            "source": "ollama",
+            "thought": "Инструмент не нужен",
+            "action": "answer",
+            "observation": "-",
+            "reply": "Запомнил разговор про Череповец.",
+            "steps": [],
+        }
+        st_new, d_new = self.request_json("POST", "/api/sessions", {})
+        self.assertEqual(st_new, 200)
+        sid = d_new["session"]["id"]
+
+        st_chat, d_chat = self.request_json("POST", "/api/chat", {"message": "Привет из Череповца", "session_id": sid})
+        self.assertEqual(st_chat, 200)
+        self.assertEqual(d_chat["session_id"], sid)
+        self.assertIn("Череповца", d_chat["session_title"])
+
+        st_msgs, d_msgs = self.request_json("GET", f"/api/sessions/{sid}")
+        self.assertEqual(st_msgs, 200)
+        self.assertEqual(len(d_msgs["messages"]), 2)
+
+        st_q, d_q = self.request_json("GET", "/api/sessions?q=%D1%87%D0%B5%D1%80%D0%B5%D0%BF%D0%BE%D0%B2")
+        self.assertEqual(st_q, 200)
+        self.assertEqual(len(d_q["sessions"]), 1)
+
+        st_add, d_add = self.request_json("POST", "/api/memory/add", {"content": "Мой проект Крепкий Орешек", "category": "Проекты"})
+        self.assertEqual(st_add, 200)
+        self.assertTrue(d_add["created"])
+        fact_id = d_add["fact"]["id"]
+        self.assertEqual(d_add["fact"]["category"], "Проекты")
+
+        with (
+            patch("tools.get_system_metrics_dict", return_value={"os": "Windows 11", "cpu_cores": 16, "ram": {"total_gb": 16.0}, "disks": []}),
+            patch("pc_diag.get_gpu_info", return_value={"name": "RTX 4050", "vram_total_mb": 6141}),
+        ):
+            st_lp, d_lp = self.request_json("POST", "/api/memory/laptop-profile")
+            self.assertEqual(st_lp, 200)
+            self.assertTrue(any("RTX 4050" in f["content"] for f in d_lp["facts"]))
+
+        st_del_f, _ = self.request_json("POST", "/api/memory/delete", {"id": fact_id})
+        self.assertEqual(st_del_f, 200)
+
+        st_del_s, d_del_s = self.request_json("POST", "/api/sessions/delete", {"id": sid})
+        self.assertEqual(st_del_s, 200)
+        self.assertEqual(d_del_s["sessions"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

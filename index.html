@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Qwen Agent v2.2 — ПК-помощник</title>
+  <title>Qwen Agent v2.3 — ПК-помощник</title>
   <style>
     :root {
       --bg: #0c0a18;
@@ -43,8 +43,35 @@
     .tab-view { flex: 1; min-height: 0; display: none; }
     .tab-view.active { display: flex; }
 
-    /* Вкладка Чат */
-    #tab-chat.active { display: grid; grid-template-columns: 1fr 290px; }
+    /* Вкладка Чат (3 колонки: сохранённые чаты | диалог | память и дом) */
+    #tab-chat.active { display: grid; grid-template-columns: 245px 1fr 300px; }
+    .sessions-col {
+      border-right: 1px solid var(--border); padding: 14px; background: rgba(17,14,32,0.75);
+      display: flex; flex-direction: column; gap: 10px; min-height: 0;
+    }
+    .sessions-col h3 { margin: 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    #sessions-list {
+      list-style: none; padding: 0; margin: 0; overflow-y: auto; flex: 1;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .sess-item {
+      background: #100d20; border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+      cursor: pointer; display: flex; align-items: flex-start; justify-content: space-between; gap: 6px;
+    }
+    .sess-item:hover { border-color: var(--accent); }
+    .sess-item.active { border-color: var(--accent); background: rgba(107,70,255,0.2); }
+    .sess-title { font-size: 13px; font-weight: 600; word-break: break-word; }
+    .sess-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .cat-tag {
+      display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      margin-bottom: 3px; border: 1px solid var(--border); color: #d8c8ff; background: rgba(155,109,255,0.16);
+    }
+    .mem-add-form { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+    .mem-add-row { display: flex; gap: 6px; }
+    select {
+      padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border);
+      background: #0e0b1c; color: var(--text); font-size: 13px; outline: none;
+    }
     .chat-col { display: flex; flex-direction: column; min-height: 0; }
     #messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
     .msg { max-width: 78%; padding: 12px 15px; border-radius: 14px; line-height: 1.5; white-space: pre-wrap; }
@@ -72,8 +99,12 @@
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     form.chat-form { display: flex; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); background: rgba(21,18,38,0.85); }
     input[type="text"] {
-      flex: 1; padding: 11px 14px; border-radius: 10px; border: 1px solid var(--border);
+      padding: 11px 14px; border-radius: 10px; border: 1px solid var(--border);
       background: #0e0b1c; color: var(--text); font-size: 14px; outline: none;
+    }
+    form.chat-form input[type="text"], .sort-controls input[type="text"] { flex: 1; }
+    #session-search-input, #mem-add-input {
+      flex: 0 0 auto; width: 100%; height: 34px; padding: 6px 10px; font-size: 13px; border-radius: 8px;
     }
     input[type="text"]:focus { border-color: var(--accent); }
     aside { border-left: 1px solid var(--border); padding: 18px; background: rgba(21,18,38,0.6); overflow-y: auto; }
@@ -155,7 +186,7 @@
     .muted-note { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
     @media (max-width: 900px) {
       #tab-chat.active { grid-template-columns: 1fr; }
-      aside { display: none; }
+      .sessions-col, aside { display: none; }
       .tables-grid { grid-template-columns: 1fr; }
     }
   </style>
@@ -172,13 +203,21 @@
   </header>
 
   <main class="tab-view active" id="tab-chat">
+    <section class="sessions-col">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+        <h3>Чаты (SQLite)</h3>
+        <button class="btn-sec" id="new-session-btn" type="button" style="padding:4px 9px; font-size:12px;">+ Новый</button>
+      </div>
+      <input id="session-search-input" type="text" placeholder="Поиск по прошлым чатам..." />
+      <ul id="sessions-list"><li>Загрузка...</li></ul>
+    </section>
+
     <section class="chat-col">
       <div id="messages"></div>
       <div class="chips">
         <button class="chip" type="button">Проверь установленные приложения и найди игры-призраки</button>
         <button class="chip" type="button">Проверь производительность ПК и процессы</button>
-        <button class="chip" type="button">Найди папку Mount and Blade II Bannerlord</button>
-        <button class="chip" type="button">Прочитай файл README.md</button>
+        <button class="chip" type="button">Найди в истории, что мы обсуждали про South Park</button>
         <button class="chip" type="button">Что ты помнишь обо мне?</button>
       </div>
       <form class="chat-form" id="chat-form">
@@ -187,7 +226,21 @@
       </form>
     </section>
     <aside>
-      <h3>Долговременная память</h3>
+      <h3>Память и дом (SQLite)</h3>
+      <button class="btn-primary" id="laptop-profile-btn" type="button" style="width:100%; margin-bottom:10px; padding:8px 10px; font-size:13px;">Обновить паспорт ноутбука</button>
+      <form class="mem-add-form" id="mem-add-form">
+        <input id="mem-add-input" type="text" placeholder="Добавить факт вручную..." />
+        <div class="mem-add-row">
+          <select id="mem-cat-select" style="flex:1;">
+            <option value="Профиль">Профиль</option>
+            <option value="Ноутбук">Ноутбук</option>
+            <option value="Проекты">Проекты</option>
+            <option value="Заметки" selected>Заметки</option>
+          </select>
+          <button class="btn-sec" type="submit" style="border-radius:8px;">Добавить</button>
+        </div>
+      </form>
+      <div id="mem-status-note" class="muted-note" style="margin:0 0 10px;"></div>
       <ul id="memory-list"><li>Загрузка...</li></ul>
     </aside>
   </main>
@@ -319,6 +372,16 @@
     const form = document.getElementById("chat-form");
     const input = document.getElementById("prompt");
     const sendBtn = document.getElementById("send-btn");
+    const sessionsListEl = document.getElementById("sessions-list");
+    const sessionSearchInput = document.getElementById("session-search-input");
+    const newSessionBtn = document.getElementById("new-session-btn");
+    const laptopProfileBtn = document.getElementById("laptop-profile-btn");
+    const memAddForm = document.getElementById("mem-add-form");
+    const memAddInput = document.getElementById("mem-add-input");
+    const memCatSelect = document.getElementById("mem-cat-select");
+    const memStatusNote = document.getElementById("mem-status-note");
+
+    let currentSessionId = null;
 
     const btnTabChat = document.getElementById("btn-tab-chat");
     const btnTabPc = document.getElementById("btn-tab-pc");
@@ -409,35 +472,46 @@
       return box;
     }
 
-    async function deleteMemory(index) {
+    async function deleteMemoryById(factId) {
       const res = await fetch("/api/memory/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ index }),
+        body: JSON.stringify({ id: factId }),
       });
       const data = await res.json();
-      if (res.ok && data.memory) renderMemory(data.memory);
+      if (res.ok && data.facts) renderMemory(data.facts);
     }
 
-    function renderMemory(items) {
+    function renderMemory(facts) {
       memoryEl.innerHTML = "";
-      if (!items || items.length === 0) {
+      if (!facts || facts.length === 0) {
         const li = document.createElement("li");
-        li.textContent = "Память пока пуста. Напишите «Запомни ...»";
+        li.textContent = "Память пока пуста. Нажмите «Обновить паспорт ноутбука» или напишите «Запомни ...»";
         memoryEl.appendChild(li);
         return;
       }
-      items.forEach((fact, idx) => {
+      facts.forEach((fact, idx) => {
         const li = document.createElement("li");
-        const span = document.createElement("span");
-        span.textContent = `${idx + 1}. ${fact}`;
+        const wrap = document.createElement("div");
+        const cat = typeof fact === "object" && fact.category ? fact.category : "Заметки";
+        const content = typeof fact === "object" ? fact.content : String(fact);
+        const tag = document.createElement("span");
+        tag.className = "cat-tag";
+        tag.textContent = cat;
+        const txt = document.createElement("div");
+        txt.textContent = `${idx + 1}. ${content}`;
+        wrap.appendChild(tag);
+        wrap.appendChild(txt);
+
         const delBtn = document.createElement("button");
         delBtn.className = "mem-del";
         delBtn.type = "button";
         delBtn.title = "Удалить факт из памяти";
         delBtn.textContent = "×";
-        delBtn.addEventListener("click", () => deleteMemory(idx + 1));
-        li.appendChild(span);
+        delBtn.addEventListener("click", () => {
+          if (typeof fact === "object" && fact.id) deleteMemoryById(fact.id);
+        });
+        li.appendChild(wrap);
         li.appendChild(delBtn);
         memoryEl.appendChild(li);
       });
@@ -447,7 +521,111 @@
       const res = await fetch("/api/memory");
       const data = await res.json();
       if (data.model) modelEl.textContent = data.model;
-      renderMemory(data.memory);
+      renderMemory(data.facts || data.memory);
+    }
+
+    function renderSessions(sessions) {
+      sessionsListEl.innerHTML = "";
+      if (!sessions || sessions.length === 0) {
+        const li = document.createElement("li");
+        li.className = "muted-note";
+        li.textContent = "Сохранённых чатов пока нет.";
+        sessionsListEl.appendChild(li);
+        return;
+      }
+      sessions.forEach((s) => {
+        const li = document.createElement("li");
+        li.className = "sess-item" + (s.id === currentSessionId ? " active" : "");
+        const info = document.createElement("div");
+        info.style.flex = "1";
+        const title = document.createElement("div");
+        title.className = "sess-title";
+        title.textContent = s.title || `Чат #${s.id}`;
+        const meta = document.createElement("div");
+        meta.className = "sess-meta";
+        const src = s.source === "cli" ? "консоль" : "веб";
+        meta.textContent = `${(s.updated_at || "").slice(0, 16)} · ${s.message_count || 0} сообщ. · ${src}`;
+        info.appendChild(title);
+        info.appendChild(meta);
+        info.addEventListener("click", () => openSession(s.id));
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "mem-del";
+        delBtn.type = "button";
+        delBtn.title = "Удалить чат";
+        delBtn.textContent = "×";
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          deleteSession(s.id);
+        });
+
+        li.appendChild(info);
+        li.appendChild(delBtn);
+        sessionsListEl.appendChild(li);
+      });
+    }
+
+    async function loadSessions(query = "") {
+      const url = query ? `/api/sessions?q=${encodeURIComponent(query)}` : "/api/sessions";
+      const res = await fetch(url);
+      const data = await res.json();
+      if (res.ok) renderSessions(data.sessions || []);
+      return data.sessions || [];
+    }
+
+    async function openSession(sessionId) {
+      const res = await fetch(`/api/sessions/${sessionId}`);
+      const data = await res.json();
+      if (!res.ok) return;
+      currentSessionId = sessionId;
+      messagesEl.innerHTML = "";
+      const msgs = data.messages || [];
+      if (msgs.length === 0) {
+        addMsg("bot", "Новый чат готов. История этой беседы сохраняется в локальной базе SQLite.");
+      } else {
+        msgs.forEach((m) => {
+          addMsg(m.role === "user" ? "user" : "bot", m.content, m.trace || "");
+        });
+      }
+      await loadSessions(sessionSearchInput.value.trim());
+    }
+
+    async function createNewSession() {
+      const res = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok && data.session) {
+        currentSessionId = data.session.id;
+        messagesEl.innerHTML = "";
+        addMsg("bot", "Создан новый чат (SQLite). Старые беседы остались в списке слева.");
+        renderSessions(data.sessions || []);
+      }
+    }
+
+    async function deleteSession(sessionId) {
+      const res = await fetch("/api/sessions/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: sessionId }),
+      });
+      const data = await res.json();
+      if (!res.ok) return;
+      const sessions = data.sessions || [];
+      if (currentSessionId === sessionId) {
+        currentSessionId = null;
+        if (sessions.length > 0) {
+          await openSession(sessions[0].id);
+        } else {
+          messagesEl.innerHTML = "";
+          addMsg("bot", "Чат удалён. Напиши сообщение — автоматически создастся новый чат.");
+          renderSessions([]);
+        }
+      } else {
+        renderSessions(sessions);
+      }
     }
 
     async function sendText(text) {
@@ -458,22 +636,18 @@
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text }),
+          body: JSON.stringify({ message: text, session_id: currentSessionId }),
         });
         const data = await res.json();
         pending.remove();
         if (!res.ok) {
           addMsg("bot", "Ошибка: " + (data.error || res.status));
         } else {
-          let trace = `[${data.source}] ${data.thought} -> ${data.action} -> ${data.observation}`;
-          if (Array.isArray(data.steps) && data.steps.length > 1) {
-            const stepLines = data.steps.map(
-              (s) => `Шаг ${s.step}: ${s.action}(${JSON.stringify(s.arg)}) -> ${s.observation}`
-            );
-            trace = `[${data.source}] ${data.thought}\n` + stepLines.join("\n");
-          }
+          if (data.session_id) currentSessionId = data.session_id;
+          let trace = data.trace || `[${data.source}] ${data.thought} -> ${data.action} -> ${data.observation}`;
           addMsg("bot", data.reply, trace);
-          renderMemory(data.memory);
+          if (data.facts) renderMemory(data.facts);
+          if (data.sessions) renderSessions(data.sessions);
         }
       } catch (err) {
         pending.remove();
@@ -496,10 +670,51 @@
       btn.addEventListener("click", () => sendText(btn.textContent));
     });
 
-    document.getElementById("clear-btn").addEventListener("click", async () => {
-      await fetch("/api/clear", { method: "POST" });
-      messagesEl.innerHTML = "";
-      addMsg("bot", "Чат очищен. Долговременная память сохранена.");
+    document.getElementById("clear-btn").addEventListener("click", createNewSession);
+    newSessionBtn.addEventListener("click", createNewSession);
+
+    let searchTimer = null;
+    sessionSearchInput.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadSessions(sessionSearchInput.value.trim()), 200);
+    });
+
+    memAddForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const content = memAddInput.value.trim();
+      if (!content) return;
+      const category = memCatSelect.value;
+      const res = await fetch("/api/memory/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, category }),
+      });
+      const data = await res.json();
+      if (res.ok && data.facts) {
+        memAddInput.value = "";
+        renderMemory(data.facts);
+        memStatusNote.textContent = data.created ? `Добавлено в «${category}».` : "Такой факт уже есть в памяти.";
+      }
+    });
+
+    laptopProfileBtn.addEventListener("click", async () => {
+      laptopProfileBtn.disabled = true;
+      laptopProfileBtn.textContent = "Собираю паспорт...";
+      try {
+        const res = await fetch("/api/memory/laptop-profile", { method: "POST" });
+        const data = await res.json();
+        if (res.ok && data.facts) {
+          renderMemory(data.facts);
+          memStatusNote.textContent = data.message || "Паспорт ноутбука обновлён.";
+        } else {
+          memStatusNote.textContent = data.error || "Ошибка обновления паспорта.";
+        }
+      } catch (err) {
+        memStatusNote.textContent = "Ошибка: " + err.message;
+      } finally {
+        laptopProfileBtn.disabled = false;
+        laptopProfileBtn.textContent = "Обновить паспорт ноутбука";
+      }
     });
 
     /* ----- Вкладка «ПК и сортировка» ----- */
@@ -1099,8 +1314,16 @@
       }
     });
 
-    addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.2. Можешь общаться в чате или открыть вкладки «ПК и сортировка» и «Приложения» сверху.");
-    loadMemory();
+    async function initApp() {
+      await loadMemory();
+      const sessions = await loadSessions();
+      if (sessions.length > 0) {
+        await openSession(sessions[0].id);
+      } else {
+        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.3. Все чаты и память теперь сохраняются в локальной базе SQLite.");
+      }
+    }
+    initApp();
   </script>
 </body>
 </html>

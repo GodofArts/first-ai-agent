@@ -6,6 +6,7 @@ import urllib.request
 from pathlib import Path
 
 import apps_audit
+import memory_store
 import organizer
 import pc_diag
 import tools
@@ -52,6 +53,7 @@ BASE_SYSTEM_PROMPT = (
     '- "remember": запомнить факт о пользователе. В arg передай факт кратко.\n'
     '- "forget": удалить факт из памяти по номеру или слову. В arg передай номер или слово.\n'
     '- "recall": показать список долговременной памяти. В arg передай "".\n'
+    '- "search_history": поиск по прошлым чатам и долговременной памяти (строго только чтение). В arg передай ключевое слово (например "South Park" или "Bannerlord").\n'
     '- "done": все нужные данные уже собраны инструментами, можно отвечать пользователю. В arg передай "".\n'
     '- "answer": простой разговорный вопрос, где инструменты НЕ нужны. В arg напиши краткий ответ на русском.'
 )
@@ -83,24 +85,56 @@ APPS_ADVICE_SYSTEM_PROMPT = (
 )
 
 
+def _db_paths() -> tuple[Path, Path | None]:
+    return memory_store.resolve_db_and_legacy(MEMORY_FILE)
+
+
+def load_facts() -> list[dict[str, object]]:
+    db_path, legacy = _db_paths()
+    return memory_store.list_facts(db_path=db_path, legacy_json=legacy)
+
+
 def load_memory() -> list[str]:
-    return tools.load_memory(MEMORY_FILE)
+    db_path, legacy = _db_paths()
+    return memory_store.list_fact_texts(db_path=db_path, legacy_json=legacy)
 
 
 def save_memory(items: list[str]) -> None:
-    tools.save_memory(items, MEMORY_FILE)
+    db_path, legacy = _db_paths()
+    memory_store.replace_all_facts(items, db_path=db_path, legacy_json=legacy)
 
 
-def tool_remember(fact: str) -> str:
-    return tools.tool_remember(fact, memory_file=MEMORY_FILE)
+def tool_remember(fact: str, *, category: str | None = None) -> str:
+    clean_fact = fact.strip()
+    if not clean_fact:
+        return "Нечего запоминать: передан пустой текст."
+    db_path, legacy = _db_paths()
+    saved, _, total = memory_store.add_fact(
+        clean_fact,
+        category=category,
+        db_path=db_path,
+        legacy_json=legacy,
+    )
+    cat = saved["category"] if saved else memory_store.DEFAULT_CATEGORY
+    return f"Запомнил ({total}) [{cat}]: {clean_fact}"
 
 
 def tool_recall(_: str = "") -> str:
-    return tools.tool_recall(_, memory_file=MEMORY_FILE)
+    facts = load_facts()
+    if not facts:
+        return "Память пока пуста."
+    return "; ".join(f"{i}. [{f['category']}] {f['content']}" for i, f in enumerate(facts, start=1))
 
 
 def tool_forget(target: str) -> str:
-    return tools.tool_forget(target, memory_file=MEMORY_FILE)
+    db_path, legacy = _db_paths()
+    return memory_store.delete_fact_by_target(target, db_path=db_path, legacy_json=legacy)
+
+
+def tool_search_history(query: str = "") -> str:
+    db_path, legacy = _db_paths()
+    res = memory_store.search_history(query, db_path=db_path, legacy_json=legacy)
+    return memory_store.format_search_history_text(res)
 
 
 def tool_perf(_: str = "") -> str:
@@ -141,6 +175,7 @@ TOOLS = {
     "remember": tool_remember,
     "forget": tool_forget,
     "recall": tool_recall,
+    "search_history": tool_search_history,
 }
 
 # Строгая JSON Schema для Structured Output в Ollama (GBNF-грамматика на уровне llama.cpp)
@@ -158,11 +193,11 @@ ROUTER_JSON_SCHEMA: dict[str, object] = {
 
 
 def build_system_prompt(base_prompt: str = BASE_SYSTEM_PROMPT) -> str:
-    memories = load_memory()
-    if not memories:
+    facts_list = load_facts()
+    if not facts_list:
         return base_prompt
-    facts = "\n".join(f"- {item}" for item in memories)
-    return f"{base_prompt}\n\nДолговременная память о пользователе:\n{facts}"
+    facts = "\n".join(f"- [{item['category']}] {item['content']}" for item in facts_list)
+    return f"{base_prompt}\n\nДолговременная память о пользователе и ноутбуке:\n{facts}"
 
 
 def call_ollama(
@@ -219,6 +254,34 @@ def choose_action_rules(user_text: str) -> tuple[str, str]:
     if any(word in text for word in ("забудь", "удали из памяти", "удали факт")):
         target = _extract_after_keyword(user_text, ("удали из памяти", "удали факт", "забудь"))
         return "forget", target
+    if any(
+        word in text
+        for word in (
+            "в истории",
+            "мы говорили",
+            "мы обсуждали",
+            "что обсуждали",
+            "прошлых чат",
+            "найди в чатах",
+            "история чатов",
+            "поищи в истории",
+        )
+    ):
+        query = _extract_after_keyword(
+            user_text,
+            (
+                "поищи в истории",
+                "найди в истории",
+                "найди в чатах",
+                "в истории чатов",
+                "в истории",
+                "мы говорили",
+                "мы обсуждали",
+                "что обсуждали",
+                "прошлых чатах",
+            ),
+        )
+        return "search_history", query
     if any(word in text for word in ("память", "помнишь")):
         return "recall", ""
     if any(word in text for word in ("откати сортировк", "отмени сортировк", "undo")):
@@ -523,8 +586,11 @@ def run_agent(user_text: str, history: list[dict[str, str]] | None = None) -> di
 
 
 if __name__ == "__main__":
+    db_path, legacy = _db_paths()
+    cli_session = memory_store.create_session(source="cli", db_path=db_path, legacy_json=legacy)
+    cli_session_id = int(cli_session["id"])
     chat_history: list[dict[str, str]] = []
-    print(f"Локальный ИИ-помощник v2.2 (ReAct + диагностика ПК + сортировка + аудит приложений + {OLLAMA_MODEL}).")
+    print(f"Локальный ИИ-помощник v2.3 (SQLite-память + история чатов + диагностика ПК + {OLLAMA_MODEL}).")
     print("Введите 'выход' для завершения.\n")
     while True:
         query = input("Вы: ").strip()
@@ -540,9 +606,19 @@ if __name__ == "__main__":
                 print(
                     f"  [Шаг {step['step']}] {step['action']}({step['arg']!r}) -> {step['observation']}"
                 )
+            trace_str = f"[{result['source']}] {result['thought']}"
         else:
             print(
                 f"[{result['source']}] [Мысль] {result['thought']} -> "
                 f"[Действие] {result['action']} -> [Наблюдение] {result['observation']}"
             )
+            trace_str = f"[{result['source']}] {result['thought']} -> {result['action']} -> {result['observation']}"
+        memory_store.append_turn(
+            cli_session_id,
+            query,
+            str(result["reply"]),
+            trace=trace_str,
+            db_path=db_path,
+            legacy_json=legacy,
+        )
         print(f"Агент: {result['reply']}\n")
