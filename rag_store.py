@@ -5,7 +5,6 @@ import math
 import os
 import re
 import sqlite3
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -15,13 +14,18 @@ import zipfile
 from pathlib import Path
 
 import memory_store
-import tools
 
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 МБ на один документ
-MAX_FILES_PER_INDEX = 2000
+MAX_FILES_PER_INDEX = 3000
 MAX_CHUNK_CHARS = 900
 OVERLAP_LINES = 2
 EMBED_BATCH_SIZE = 16
+
+# Windows file attributes для пропуска облачных заглушек OneDrive (чтобы не скачивать файлы из сети)
+_WIN_ATTR_OFFLINE = 0x00001000
+_WIN_ATTR_RECALL_ON_OPEN = 0x00040000
+_WIN_ATTR_RECALL_ON_DATA_ACCESS = 0x00400000
+_WIN_CLOUD_MASK = _WIN_ATTR_OFFLINE | _WIN_ATTR_RECALL_ON_OPEN | _WIN_ATTR_RECALL_ON_DATA_ACCESS
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "")
 OLLAMA_EMBED_MODEL_ENV = os.getenv("OLLAMA_EMBED_MODEL", "").strip()
@@ -32,6 +36,10 @@ EMBED_MODEL_CANDIDATES = (
     "all-minilm",
     "snowflake-arctic-embed",
 )
+
+# Корни сканирования по умолчанию (если None — вычисляются динамически: профиль пользователя + C:\dev).
+# В юнит-тестах можно подменить через patch.object(rag_store, "CUSTOM_SCAN_ROOTS", [tmp_dir]).
+CUSTOM_SCAN_ROOTS: list[Path] | None = None
 
 ALLOWED_TEXT_EXTS = {
     ".md",
@@ -58,7 +66,44 @@ ALLOWED_TEXT_EXTS = {
 DOCX_EXT = ".docx"
 PDF_EXT = ".pdf"
 
-SKIP_DIR_NAMES = {
+# Неснимаемый системный чёрный список папок (ОС Windows, кэши, игры, приватность)
+SYSTEM_BLACKLIST_DIRS = {
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "application data",
+    "local settings",
+    "cookies",
+    "nethood",
+    "printhood",
+    "recent",
+    "sendto",
+    "start menu",
+    "templates",
+    "winsxs",
+    "recovery",
+    "perflogs",
+    "msocache",
+    "$recycle.bin",
+    "system volume information",
+    "contacts",
+    "favorites",
+    "links",
+    "searches",
+    "saved games",
+    "my games",
+    "ansel",
+    "games",
+    "steam",
+    "steamapps",
+    "epic games",
+    "paradox interactive",
+    "rockstar games",
+    "electronic arts",
+    "music",
+    "videos",
     ".git",
     ".venv",
     "venv",
@@ -69,11 +114,6 @@ SKIP_DIR_NAMES = {
     ".ssh",
     ".gnupg",
     ".aws",
-    "appdata",
-    "programdata",
-    "windows",
-    "$recycle.bin",
-    "system volume information",
     "dist",
     "build",
     ".pytest_cache",
@@ -81,10 +121,6 @@ SKIP_DIR_NAMES = {
     ".idea",
     ".vscode",
     ".antigravity",
-    "winsxs",
-    "recovery",
-    "perflogs",
-    "msocache",
 }
 
 SECRET_OR_DATA_EXTS = {
@@ -153,6 +189,8 @@ QUERY_STOP_WORDS = {
     "расскажи",
     "написано",
     "сказано",
+    "входит",
+    "делать",
     "документах",
     "документы",
     "документам",
@@ -183,6 +221,32 @@ def _get_ollama_base_url() -> str:
     return "http://127.0.0.1:11434"
 
 
+def get_scan_roots(scan_roots: list[Path] | None = None) -> list[dict[str, str]]:
+    if scan_roots is not None:
+        raw_roots = list(scan_roots)
+    elif CUSTOM_SCAN_ROOTS is not None:
+        raw_roots = list(CUSTOM_SCAN_ROOTS)
+    else:
+        raw_roots = [Path.home(), Path(r"C:\dev")]
+
+    roots: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for p in raw_roots:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        if not resolved.exists() or not resolved.is_dir():
+            continue
+        key = str(resolved).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        label = "Профиль пользователя" if resolved == Path.home().resolve() else resolved.name or str(resolved)
+        roots.append({"label": label, "path": str(resolved)})
+    return roots
+
+
 def init_rag_db(
     db_path: Path = memory_store.DEFAULT_DB_FILE,
     legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
@@ -191,17 +255,16 @@ def init_rag_db(
     with memory_store._connect(db_path) as conn:
         conn.executescript(
             """
-            CREATE TABLE IF NOT EXISTS rag_folders (
+            CREATE TABLE IF NOT EXISTS rag_blacklist (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT NOT NULL UNIQUE,
-                label TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                added_at TEXT NOT NULL,
-                last_indexed_at TEXT NOT NULL DEFAULT ''
+                pattern TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL DEFAULT 'name',
+                note TEXT NOT NULL DEFAULT '',
+                added_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS rag_files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                folder_id INTEGER NOT NULL REFERENCES rag_folders(id) ON DELETE CASCADE,
+                root_path TEXT NOT NULL DEFAULT '',
                 path TEXT NOT NULL UNIQUE,
                 rel_path TEXT NOT NULL,
                 ext TEXT NOT NULL,
@@ -210,7 +273,6 @@ def init_rag_db(
                 chunk_count INTEGER NOT NULL DEFAULT 0,
                 indexed_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_rag_files_folder ON rag_files(folder_id);
             CREATE TABLE IF NOT EXISTS rag_chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 file_id INTEGER NOT NULL REFERENCES rag_files(id) ON DELETE CASCADE,
@@ -234,105 +296,88 @@ def init_rag_db(
             """
         )
 
-        # Один раз предлагаем рабочую папку C:\dev\Antigravity для основной БД
-        try:
-            is_prod_db = db_path.resolve() == memory_store.DEFAULT_DB_FILE.resolve()
-        except OSError:
-            is_prod_db = str(db_path) == str(memory_store.DEFAULT_DB_FILE)
-
-        seeded = conn.execute("SELECT value FROM meta WHERE key = 'rag_defaults_seeded'").fetchone()
-        if is_prod_db and seeded is None:
-            if tools.WORKSPACE_DIR.exists() and tools.WORKSPACE_DIR.is_dir():
-                ws = str(tools.WORKSPACE_DIR.resolve())
-                now = _now_str()
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO rag_folders (path, label, enabled, added_at)
-                    VALUES (?, ?, 1, ?)
-                    """,
-                    (ws, "Antigravity (рабочая папка)", now),
-                )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('rag_defaults_seeded', '1')"
+        # Плавная миграция схемы, если БД была создана старой версией с folder_id вместо root_path
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(rag_files)").fetchall()}
+        if "folder_id" in cols and "root_path" not in cols:
+            conn.executescript(
+                """
+                DROP TABLE IF EXISTS rag_chunks_fts;
+                DROP TABLE IF EXISTS rag_chunks;
+                DROP TABLE IF EXISTS rag_files;
+                DROP TABLE IF EXISTS rag_folders;
+                CREATE TABLE rag_files (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_path TEXT NOT NULL DEFAULT '',
+                    path TEXT NOT NULL UNIQUE,
+                    rel_path TEXT NOT NULL,
+                    ext TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL DEFAULT 0,
+                    indexed_at TEXT NOT NULL
+                );
+                CREATE TABLE rag_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL REFERENCES rag_files(id) ON DELETE CASCADE,
+                    chunk_index INTEGER NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    heading TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL DEFAULT '',
+                    embedding_model TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX idx_rag_chunks_file ON rag_chunks(file_id, chunk_index);
+                CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(
+                    chunk_id UNINDEXED,
+                    file_id UNINDEXED,
+                    file_path UNINDEXED,
+                    heading,
+                    content,
+                    tokenize='unicode61'
+                );
+                """
             )
 
 
 # ---------------------------------------------------------------------------
-# Безопасность путей и управление белым списком папок
+# Управление пользовательским чёрным списком исключений
 # ---------------------------------------------------------------------------
 
 
-def _resolve_folder_alias(raw_path: str) -> Path:
-    cleaned = raw_path.strip().strip('"\' ')
-    low = cleaned.lower()
-    home = Path.home()
-    aliases = {
-        "documents": home / "Documents",
-        "документы": home / "Documents",
-        "desktop": home / "Desktop",
-        "рабочий стол": home / "Desktop",
-        "downloads": home / "Downloads",
-        "загрузки": home / "Downloads",
-        "workspace": tools.WORKSPACE_DIR,
-        "antigravity": tools.WORKSPACE_DIR,
-    }
-    if low in aliases:
-        return aliases[low]
-    return Path(cleaned).expanduser()
+def _normalize_blacklist_pattern(raw: str) -> tuple[str, str]:
+    cleaned = raw.strip().strip('"\' ')
+    if not cleaned:
+        return "", "name"
+    # Если передан путь (есть слеш или двоеточие диска) — нормализуем как путь
+    if "\\" in cleaned or "/" in cleaned or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        try:
+            resolved = str(Path(cleaned).expanduser().resolve())
+        except OSError:
+            resolved = cleaned.rstrip("\\/")
+        return resolved, "path"
+    return cleaned, "name"
 
 
-def _is_inside_temp(path: Path) -> bool:
-    try:
-        temp_root = Path(tempfile.gettempdir()).resolve()
-        path.resolve().relative_to(temp_root)
-        return True
-    except (OSError, ValueError):
-        return False
+def _path_matches_user_rules(path_obj: Path, user_rules: list[dict[str, object]]) -> bool:
+    parts_low = [p.lower() for p in path_obj.parts]
+    full_low = str(path_obj).lower()
+
+    for rule in user_rules:
+        pat = str(rule["pattern"]).lower().rstrip("\\/")
+        kind = str(rule["kind"])
+        if not pat:
+            continue
+        if kind == "path":
+            if full_low == pat or full_low.startswith(pat + "\\") or full_low.startswith(pat + "/"):
+                return True
+        else:
+            if pat in parts_low:
+                return True
+    return False
 
 
-def validate_folder_path(raw_path: str) -> tuple[Path | None, str]:
-    if not raw_path or not raw_path.strip():
-        return None, "Укажите путь к папке для добавления в базу знаний."
-    candidate = _resolve_folder_alias(raw_path)
-    try:
-        resolved = candidate.resolve()
-    except OSError as err:
-        return None, f"Некорректный путь: {err}"
-
-    if not resolved.exists():
-        return None, f"Папка не найдена: {resolved}"
-    if not resolved.is_dir():
-        return None, f"Указанный путь — это файл, а нужна папка: {resolved}"
-
-    if resolved == resolved.parent:
-        return None, f"Нельзя индексировать корень диска ({resolved}) целиком — выберите конкретную папку."
-
-    parts_low = [p.lower() for p in resolved.parts]
-    forbidden_roots = {"windows", "program files", "program files (x86)", "programdata"}
-    if len(parts_low) >= 2 and parts_low[1] in forbidden_roots:
-        return None, f"Системная папка Windows ({resolved}) запрещена для индексации."
-
-    always_blocked = {
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        ".git",
-        "reg_backups",
-        "project_clients",
-        "$recycle.bin",
-        "system volume information",
-    }
-    for part in parts_low:
-        if part in always_blocked:
-            return None, f"Папка '{part}' защищена правилами приватности и не может быть добавлена."
-
-    if "appdata" in parts_low and not _is_inside_temp(resolved):
-        return None, f"Системная папка AppData ({resolved}) запрещена для индексации."
-
-    return resolved, ""
-
-
-def list_folders(
+def list_blacklist(
     *,
     db_path: Path = memory_store.DEFAULT_DB_FILE,
     legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
@@ -340,103 +385,91 @@ def list_folders(
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
     with memory_store._connect(db_path) as conn:
         rows = conn.execute(
-            """
-            SELECT f.id, f.path, f.label, f.enabled, f.added_at, f.last_indexed_at,
-                   COUNT(rf.id) AS file_count,
-                   COALESCE(SUM(rf.chunk_count), 0) AS chunk_count
-            FROM rag_folders f
-            LEFT JOIN rag_files rf ON rf.folder_id = f.id
-            GROUP BY f.id
-            ORDER BY f.id ASC
-            """
+            "SELECT id, pattern, kind, note, added_at FROM rag_blacklist ORDER BY id ASC"
         ).fetchall()
-    result = []
-    for r in rows:
-        item = dict(r)
-        item["exists"] = Path(str(item["path"])).is_dir()
-        result.append(item)
-    return result
+    return [dict(r) for r in rows]
 
 
-def add_folder(
-    raw_path: str,
+def add_blacklist_rule(
+    raw_pattern: str,
     *,
-    label: str = "",
+    note: str = "",
     db_path: Path = memory_store.DEFAULT_DB_FILE,
     legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
 ) -> dict[str, object]:
-    resolved, err = validate_folder_path(raw_path)
-    if resolved is None:
-        return {"ok": False, "error": err}
+    pattern, kind = _normalize_blacklist_pattern(raw_pattern)
+    if not pattern:
+        return {"ok": False, "error": "Укажите имя папки (например Downloads) или путь для исключения."}
 
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
-    path_str = str(resolved)
-    clean_label = label.strip() or resolved.name or path_str
     now = _now_str()
+    purged_files = 0
 
     with memory_store._connect(db_path) as conn:
         existing = conn.execute(
-            "SELECT id, path, label FROM rag_folders WHERE lower(path) = lower(?)",
-            (path_str,),
+            "SELECT id, pattern, kind, note, added_at FROM rag_blacklist WHERE lower(pattern) = lower(?)",
+            (pattern,),
         ).fetchone()
         if existing is not None:
             return {
                 "ok": True,
                 "created": False,
-                "message": f"Папка уже есть в базе знаний: {existing['path']}",
-                "folder": dict(existing),
+                "message": f"Исключение уже есть в чёрном списке: {existing['pattern']}",
+                "rule": dict(existing),
+                "purged_files": 0,
             }
         cur = conn.execute(
-            "INSERT INTO rag_folders (path, label, enabled, added_at) VALUES (?, ?, 1, ?)",
-            (path_str, clean_label, now),
+            "INSERT INTO rag_blacklist (pattern, kind, note, added_at) VALUES (?, ?, ?, ?)",
+            (pattern, kind, note.strip(), now),
         )
-        fid = int(cur.lastrowid)
-        row = conn.execute(
-            "SELECT id, path, label, enabled, added_at, last_indexed_at FROM rag_folders WHERE id = ?",
-            (fid,),
+        rid = int(cur.lastrowid)
+        rule_row = conn.execute(
+            "SELECT id, pattern, kind, note, added_at FROM rag_blacklist WHERE id = ?",
+            (rid,),
         ).fetchone()
+        rule_dict = dict(rule_row)
 
+        # Сразу вычищаем из текущего индекса все файлы, попавшие под новое исключение
+        file_rows = conn.execute("SELECT id, path FROM rag_files").fetchall()
+        for fr in file_rows:
+            if _path_matches_user_rules(Path(str(fr["path"])), [rule_dict]):
+                fid = int(fr["id"])
+                conn.execute("DELETE FROM rag_chunks_fts WHERE file_id = ?", (fid,))
+                conn.execute("DELETE FROM rag_files WHERE id = ?", (fid,))
+                purged_files += 1
+
+    extra = f" (убрано из индекса файлов: {purged_files})" if purged_files else ""
     return {
         "ok": True,
         "created": True,
-        "message": f"Папка добавлена в белый список: {path_str}",
-        "folder": dict(row),
+        "message": f"Добавлено в чёрный список: {pattern}{extra}",
+        "rule": rule_dict,
+        "purged_files": purged_files,
     }
 
 
-def delete_folder(
-    folder_id: int,
+def delete_blacklist_rule(
+    rule_id: int,
     *,
     db_path: Path = memory_store.DEFAULT_DB_FILE,
     legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
 ) -> dict[str, object]:
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
     with memory_store._connect(db_path) as conn:
-        row = conn.execute("SELECT id, path FROM rag_folders WHERE id = ?", (folder_id,)).fetchone()
+        row = conn.execute("SELECT id, pattern FROM rag_blacklist WHERE id = ?", (rule_id,)).fetchone()
         if row is None:
-            return {"ok": False, "error": "Папка не найдена в базе знаний."}
-        file_ids = [
-            int(r["id"])
-            for r in conn.execute("SELECT id FROM rag_files WHERE folder_id = ?", (folder_id,)).fetchall()
-        ]
-        for fid in file_ids:
-            conn.execute("DELETE FROM rag_chunks_fts WHERE file_id = ?", (fid,))
-        conn.execute("DELETE FROM rag_folders WHERE id = ?", (folder_id,))
-    return {"ok": True, "message": f"Папка удалена из базы знаний: {row['path']}", "removed_files": len(file_ids)}
+            return {"ok": False, "error": "Правило исключения не найдено."}
+        conn.execute("DELETE FROM rag_blacklist WHERE id = ?", (rule_id,))
+    return {"ok": True, "message": f"Убрано из чёрного списка: {row['pattern']}"}
 
 
-def get_suggested_folders() -> list[dict[str, str]]:
-    home = Path.home()
-    candidates = [
-        ("Antigravity", tools.WORKSPACE_DIR),
-        ("Документы", home / "Documents"),
-        ("Рабочий стол", home / "Desktop"),
+def get_system_blacklist_summary() -> list[str]:
+    return [
+        "Windows / Program Files / ProgramData / AppData",
+        "Игры (Games, My Games, Saved Games, Steam, Epic Games)",
+        "Системные и кэши (.git, .venv, __pycache__, node_modules, точечные папки .ollama/.gemini/.ssh)",
+        "Секреты и личные базы (.env*, id_rsa*, *.pem, *.key, *.db, *.xlsx, *.csv, project_clients, reg_backups)",
     ]
-    out = []
-    for name, p in candidates:
-        if p.exists() and p.is_dir():
-            out.append({"label": name, "path": str(p.resolve())})
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +481,12 @@ def classify_file_for_rag(file_path: Path) -> tuple[bool, str]:
     name_low = file_path.name.lower()
     ext = file_path.suffix.lower()
 
-    if name_low in BLOCKED_FILE_NAMES or name_low.startswith(".env") or name_low.startswith("id_rsa") or name_low.startswith("id_ed25519"):
+    if (
+        name_low in BLOCKED_FILE_NAMES
+        or name_low.startswith(".env")
+        or name_low.startswith("id_rsa")
+        or name_low.startswith("id_ed25519")
+    ):
         return False, "secret"
     if ext in SECRET_OR_DATA_EXTS:
         return False, "secret"
@@ -461,8 +499,16 @@ def classify_file_for_rag(file_path: Path) -> tuple[bool, str]:
     return False, "unsupported"
 
 
+def _is_cloud_placeholder(st: os.stat_result) -> bool:
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _WIN_CLOUD_MASK)
+
+
 def _read_text_with_encodings(file_path: Path) -> str:
-    raw = file_path.read_bytes()
+    try:
+        raw = file_path.read_bytes()
+    except OSError:
+        return ""
     if b"\x00" in raw[:4096]:
         return ""
     for enc in ("utf-8-sig", "utf-8", "cp1251", "cp866"):
@@ -545,6 +591,7 @@ def chunk_text(
     buf_chars = 0
     current_heading = ""
     chunk_heading = ""
+    heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
 
     def flush_chunk(keep_overlap: bool) -> None:
         nonlocal buf, buf_chars, chunk_heading
@@ -571,12 +618,10 @@ def chunk_text(
             buf_chars = 0
         chunk_heading = current_heading
 
-    heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
-
     for line_no, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip()
         h_match = heading_re.match(line.strip())
-        if h_match:
+        if h_match and re.search(r"[A-Za-zА-Яа-яЁё0-9]", h_match.group(2)):
             new_heading = h_match.group(2).strip()[:120]
             if buf_chars >= 250 and len(h_match.group(1)) <= 3:
                 flush_chunk(keep_overlap=False)
@@ -587,7 +632,6 @@ def chunk_text(
             ):
                 chunk_heading = current_heading
 
-        # Очень длинную одиночную строку режем безопасно по кускам
         if len(line) > max_chars:
             if buf:
                 flush_chunk(keep_overlap=False)
@@ -702,61 +746,88 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Инкрементальная индексация
+# Инкрементальная индексация (Профиль + C:\dev минус Чёрный список)
 # ---------------------------------------------------------------------------
+
+
+def _dir_is_blocked(dir_path: Path, dir_name: str, user_rules: list[dict[str, object]]) -> bool:
+    name_low = dir_name.lower()
+    if name_low.startswith(".") or name_low in SYSTEM_BLACKLIST_DIRS:
+        return True
+    try:
+        if dir_path.is_symlink() or dir_path.is_junction():
+            return True
+    except OSError:
+        return True
+
+    full_low = str(dir_path).lower()
+    for rule in user_rules:
+        pat = str(rule["pattern"]).lower().rstrip("\\/")
+        kind = str(rule["kind"])
+        if not pat:
+            continue
+        if kind == "path":
+            if full_low == pat or full_low.startswith(pat + "\\") or full_low.startswith(pat + "/"):
+                return True
+        else:
+            if name_low == pat:
+                return True
+    return False
 
 
 def reindex_all(
     *,
     with_embeddings: bool = True,
+    scan_roots: list[Path] | None = None,
     db_path: Path = memory_store.DEFAULT_DB_FILE,
     legacy_json: Path | None = memory_store.LEGACY_JSON_FILE,
 ) -> dict[str, object]:
     started = time.perf_counter()
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
 
+    roots = get_scan_roots(scan_roots=scan_roots)
+    user_rules = list_blacklist(db_path=db_path, legacy_json=legacy_json)
     embed_model = detect_ollama_embed_model() if with_embeddings else None
+
     indexed = 0
     unchanged = 0
     removed = 0
     skipped_secret = 0
     skipped_pdf = 0
     skipped_large = 0
+    skipped_cloud = 0
     skipped_unsupported = 0
     errors: list[str] = []
-
     now = _now_str()
 
     with memory_store._connect(db_path) as conn:
-        folders = conn.execute(
-            "SELECT id, path, label FROM rag_folders WHERE enabled = 1 ORDER BY id ASC"
-        ).fetchall()
-
         existing_rows = conn.execute(
-            "SELECT id, folder_id, path, size_bytes, mtime_ns FROM rag_files"
+            "SELECT id, root_path, path, size_bytes, mtime_ns FROM rag_files"
         ).fetchall()
         existing_by_path: dict[str, sqlite3.Row] = {str(r["path"]): r for r in existing_rows}
         seen_paths: set[str] = set()
         total_scanned = 0
 
-        for folder in folders:
-            folder_id = int(folder["id"])
-            root = Path(str(folder["path"]))
+        for root_info in roots:
+            root = Path(root_info["path"])
+            root_str = str(root)
             if not root.exists() or not root.is_dir():
                 errors.append(f"Папка недоступна: {root}")
                 continue
 
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [
-                    d
-                    for d in dirnames
-                    if d.lower() not in SKIP_DIR_NAMES and not d.startswith(".")
-                ]
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=lambda _e: None):
+                cur_dir = Path(dirpath)
+                kept_dirs: list[str] = []
+                for dname in dirnames:
+                    sub = cur_dir / dname
+                    if not _dir_is_blocked(sub, dname, user_rules):
+                        kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
 
                 for fname in filenames:
                     if total_scanned >= MAX_FILES_PER_INDEX:
                         break
-                    fpath = Path(dirpath) / fname
+                    fpath = cur_dir / fname
                     ok_file, reason = classify_file_for_rag(fpath)
                     if not ok_file:
                         if reason == "secret":
@@ -772,34 +843,40 @@ def reindex_all(
                     except OSError:
                         continue
 
+                    if _is_cloud_placeholder(st):
+                        skipped_cloud += 1
+                        continue
+
                     if st.st_size == 0 or st.st_size > MAX_FILE_BYTES:
                         if st.st_size > MAX_FILE_BYTES:
                             skipped_large += 1
                         continue
 
                     total_scanned += 1
-                    path_str = str(fpath.resolve())
+                    try:
+                        resolved_f = fpath.resolve()
+                    except OSError:
+                        continue
+                    path_str = str(resolved_f)
                     seen_paths.add(path_str)
                     ext = fpath.suffix.lower()
 
                     prev = existing_by_path.get(path_str)
                     if (
                         prev is not None
-                        and int(prev["folder_id"]) == folder_id
                         and int(prev["size_bytes"]) == st.st_size
                         and int(prev["mtime_ns"]) == st.st_mtime_ns
                     ):
                         unchanged += 1
                         continue
 
-                    text = extract_file_text(fpath)
+                    text = extract_file_text(resolved_f)
                     chunks = chunk_text(text) if text.strip() else []
                     try:
-                        rel_path = str(fpath.resolve().relative_to(root.resolve()))
+                        rel_path = str(resolved_f.relative_to(root))
                     except ValueError:
                         rel_path = fpath.name
 
-                    # Если файл уже был в БД — очищаем старые чанки и FTS
                     if prev is not None:
                         old_fid = int(prev["id"])
                         conn.execute("DELETE FROM rag_chunks_fts WHERE file_id = ?", (old_fid,))
@@ -807,20 +884,20 @@ def reindex_all(
                         conn.execute(
                             """
                             UPDATE rag_files
-                            SET folder_id = ?, rel_path = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
+                            SET root_path = ?, rel_path = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
                                 chunk_count = ?, indexed_at = ?
                             WHERE id = ?
                             """,
-                            (folder_id, rel_path, ext, st.st_size, st.st_mtime_ns, len(chunks), now, old_fid),
+                            (root_str, rel_path, ext, st.st_size, st.st_mtime_ns, len(chunks), now, old_fid),
                         )
                         file_id = old_fid
                     else:
                         cur = conn.execute(
                             """
-                            INSERT INTO rag_files (folder_id, path, rel_path, ext, size_bytes, mtime_ns, chunk_count, indexed_at)
+                            INSERT INTO rag_files (root_path, path, rel_path, ext, size_bytes, mtime_ns, chunk_count, indexed_at)
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (folder_id, path_str, rel_path, ext, st.st_size, st.st_mtime_ns, len(chunks), now),
+                            (root_str, path_str, rel_path, ext, st.st_size, st.st_mtime_ns, len(chunks), now),
                         )
                         file_id = int(cur.lastrowid)
 
@@ -860,12 +937,7 @@ def reindex_all(
 
                     indexed += 1
 
-            conn.execute(
-                "UPDATE rag_folders SET last_indexed_at = ? WHERE id = ?",
-                (now, folder_id),
-            )
-
-        # Удаляем из индекса пропавшие файлы (или файлы отключённых папок)
+        # Удаляем пропавшие или попавшие в чёрный список файлы
         for path_str, prev in existing_by_path.items():
             if path_str not in seen_paths:
                 old_fid = int(prev["id"])
@@ -878,6 +950,10 @@ def reindex_all(
         emb_chunks = int(
             conn.execute("SELECT COUNT(*) FROM rag_chunks WHERE embedding_json != ''").fetchone()[0]
         )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('rag_last_indexed_at', ?)",
+            (now,),
+        )
 
     duration = round(time.perf_counter() - started, 2)
     search_mode = f"Гибрид (FTS5 + {embed_model})" if (embed_model and emb_chunks > 0) else "FTS5 + русский"
@@ -889,6 +965,7 @@ def reindex_all(
         "skipped_secret": skipped_secret,
         "skipped_pdf": skipped_pdf,
         "skipped_large": skipped_large,
+        "skipped_cloud": skipped_cloud,
         "skipped_unsupported": skipped_unsupported,
         "files_total": files_total,
         "chunks_total": chunks_total,
@@ -908,7 +985,8 @@ def get_status(
     probe_ollama: bool = False,
 ) -> dict[str, object]:
     init_rag_db(db_path=db_path, legacy_json=legacy_json)
-    folders = list_folders(db_path=db_path, legacy_json=legacy_json)
+    roots = get_scan_roots()
+    user_blacklist = list_blacklist(db_path=db_path, legacy_json=legacy_json)
 
     with memory_store._connect(db_path) as conn:
         files_count = int(conn.execute("SELECT COUNT(*) FROM rag_files").fetchone()[0])
@@ -916,14 +994,13 @@ def get_status(
         emb_row = conn.execute(
             "SELECT embedding_model, COUNT(*) AS cnt FROM rag_chunks WHERE embedding_json != '' GROUP BY embedding_model ORDER BY cnt DESC LIMIT 1"
         ).fetchone()
-        last_row = conn.execute("SELECT MAX(indexed_at) AS last_at FROM rag_files").fetchone()
+        last_meta = conn.execute("SELECT value FROM meta WHERE key = 'rag_last_indexed_at'").fetchone()
         recent_rows = conn.execute(
             """
-            SELECT rf.rel_path, rf.path, rf.ext, rf.chunk_count, rf.indexed_at, f.label AS folder_label
-            FROM rag_files rf
-            JOIN rag_folders f ON f.id = rf.folder_id
-            ORDER BY rf.indexed_at DESC, rf.id DESC
-            LIMIT 12
+            SELECT rel_path, path, root_path, ext, chunk_count, indexed_at
+            FROM rag_files
+            ORDER BY indexed_at DESC, id DESC
+            LIMIT 15
             """
         ).fetchall()
 
@@ -939,37 +1016,24 @@ def get_status(
         search_mode = "FTS5 + русский"
 
     return {
-        "folders": folders,
-        "folders_count": len(folders),
+        "mode_label": "Профиль + C:\\dev (чёрный список)",
+        "scan_roots": roots,
+        "system_blacklist": get_system_blacklist_summary(),
+        "user_blacklist": user_blacklist,
         "files_count": files_count,
         "chunks_count": chunks_count,
         "embedded_chunks": embedded_chunks,
         "embed_model": active_embed_model or (detected_embed or ""),
         "search_mode": search_mode,
         "pdf_available": is_pdf_available(),
-        "last_indexed_at": str(last_row["last_at"] or "") if last_row else "",
+        "last_indexed_at": str(last_meta["value"]) if last_meta is not None else "",
         "recent_files": [dict(r) for r in recent_rows],
-        "suggested_folders": get_suggested_folders(),
     }
 
 
 # ---------------------------------------------------------------------------
-# Гибридный поиск (FTS5 BM25 + кириллический фолбэк + опциональный RRF)
+# Строгий гибридный поиск (без ложных срабатываний на абракадабру и коды)
 # ---------------------------------------------------------------------------
-
-
-def _extract_query_terms(query: str) -> list[str]:
-    raw_tokens = [t.casefold() for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]+", query) if len(t) >= 2]
-    filtered = [t for t in raw_tokens if t not in QUERY_STOP_WORDS]
-    tokens = filtered if filtered else raw_tokens
-    # Убираем дубли с сохранением порядка
-    seen: set[str] = set()
-    uniq: list[str] = []
-    for t in tokens:
-        if t not in seen:
-            seen.add(t)
-            uniq.append(t)
-    return uniq[:8]
 
 
 def _russian_stem(token: str) -> str:
@@ -980,28 +1044,89 @@ def _russian_stem(token: str) -> str:
     return token
 
 
-def _build_fts_expr(terms: list[str]) -> str:
-    if not terms:
-        return ""
+def _parse_query(query: str) -> tuple[list[str], list[str]]:
+    """
+    Возвращает (exact_identifiers, word_terms).
+    - exact_identifiers: цельные коды/токены с дефисом или смешанным буквенно-цифровым составом
+      длиной >= 6 (например API-ключ или имя репозитория), которые НЕЛЬЗЯ дробить на случайные OR-куски.
+    - word_terms: обычные поисковые слова без стоп-слов.
+    """
+    exact_ids: list[str] = []
+    remaining_parts: list[str] = []
+
+    for raw_piece in re.findall(r"\S+", query):
+        piece = raw_piece.strip(".,:;!?()[]{}\"'«»")
+        if not piece:
+            continue
+        low = piece.casefold()
+        has_dash = "-" in piece and len(piece) >= 6
+        has_mix = bool(re.search(r"[a-zа-яё]", low) and re.search(r"\d", low)) and len(low) >= 6
+        if has_dash or has_mix:
+            exact_ids.append(low)
+        else:
+            remaining_parts.append(piece)
+
+    word_source = " ".join(remaining_parts)
+    raw_tokens = [t.casefold() for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]+", word_source) if len(t) >= 2]
+    filtered = [t for t in raw_tokens if t not in QUERY_STOP_WORDS]
+    tokens = filtered if filtered else raw_tokens
+
+    seen: set[str] = set()
+    uniq_words: list[str] = []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            uniq_words.append(t)
+
+    return exact_ids[:4], uniq_words[:8]
+
+
+def _term_matches_text(term: str, text_low: str) -> bool:
+    # Короткие термины (2–3 символа вроде 'ant', 'sk', 'git', 'rag') ищем только как целое слово!
+    if len(term) <= 3:
+        return bool(re.search(rf"(?<![a-zа-яё0-9_]){re.escape(term)}(?![a-zа-яё0-9_])", text_low))
+    if re.fullmatch(r"[а-яё]+", term):
+        stem = _russian_stem(term)
+        return bool(re.search(rf"(?<![а-яё]){re.escape(stem)}", text_low))
+    return bool(re.search(rf"(?<![a-z0-9_]){re.escape(term)}", text_low))
+
+
+def _build_fts_expr(exact_ids: list[str], word_terms: list[str]) -> str:
     clauses: list[str] = []
-    for t in terms:
-        stem = _russian_stem(t)
-        if stem != t:
-            clauses.append(f'("{t}"* OR "{stem}"*)')
+    # Для цельных кодов с дефисами требуем наличие ВСЕХ их сегментов (AND), а потом перепроверяем точную подстроку
+    for eid in exact_ids:
+        segs = [s for s in re.findall(r"[a-zа-яё0-9]+", eid) if len(s) >= 2]
+        if segs:
+            clauses.append("(" + " AND ".join(f'"{s}"' for s in segs) + ")")
+
+    for t in word_terms:
+        if len(t) <= 3:
+            # Без звёздочки для коротких слов (чтобы 'ant' не находил 'Antigravity')
+            clauses.append(f'"{t}"')
+        elif re.fullmatch(r"[а-яё]+", t):
+            stem = _russian_stem(t)
+            if stem != t:
+                clauses.append(f'("{t}"* OR "{stem}"*)')
+            else:
+                clauses.append(f'"{t}"*')
         else:
             clauses.append(f'"{t}"*')
+
+    if not clauses:
+        return ""
+    if len(clauses) <= 2:
+        return " AND ".join(clauses)
     return " OR ".join(clauses)
 
 
-def _make_snippet(content: str, terms: list[str], max_len: int = 340) -> str:
+def _make_snippet(content: str, exact_ids: list[str], terms: list[str], max_len: int = 340) -> str:
     compact = re.sub(r"\s+", " ", content).strip()
     if len(compact) <= max_len:
         return compact
     low = compact.casefold()
     pos = -1
-    for t in terms:
-        stem = _russian_stem(t)
-        idx = low.find(stem)
+    for target in list(exact_ids) + [_russian_stem(t) for t in terms]:
+        idx = low.find(target)
         if idx != -1:
             pos = idx
             break
@@ -1012,6 +1137,35 @@ def _make_snippet(content: str, terms: list[str], max_len: int = 340) -> str:
     prefix = "..." if start > 0 else ""
     suffix = "..." if end < len(compact) else ""
     return prefix + compact[start:end].strip() + suffix
+
+
+def _evaluate_lexical_match(
+    hay_low: str,
+    q_low: str,
+    exact_ids: list[str],
+    word_terms: list[str],
+) -> float:
+    # 1. Все цельные идентификаторы/коды (например sk-ant-api03-...) обязаны присутствовать буквально
+    for eid in exact_ids:
+        if eid not in hay_low:
+            return 0.0
+
+    exact_phrase_hit = len(q_low) >= 4 and (q_low in hay_low)
+    matched_words = sum(1 for t in word_terms if _term_matches_text(t, hay_low))
+
+    if word_terms:
+        if len(word_terms) <= 2:
+            min_required = len(word_terms)
+        else:
+            min_required = math.ceil(len(word_terms) * 0.6)
+        if not exact_phrase_hit and matched_words < min_required:
+            return 0.0
+
+    if not exact_ids and not word_terms and not exact_phrase_hit:
+        return 0.0
+
+    score = len(exact_ids) * 2.5 + matched_words * 0.8 + (2.0 if exact_phrase_hit else 0.0)
+    return score
 
 
 def search_docs(
@@ -1036,15 +1190,14 @@ def search_docs(
                 "results": [],
             }
 
-        terms = _extract_query_terms(clean)
-        stems = [_russian_stem(t) for t in terms]
+        exact_ids, word_terms = _parse_query(clean)
         q_low = clean.casefold()
 
-        # 1. FTS5 BM25 + оценка покрытия ключевых слов
         lex_scores: dict[int, float] = {}
         chunk_meta: dict[int, dict[str, object]] = {}
 
-        fts_expr = _build_fts_expr(terms)
+        # 1. FTS5-кандидаты со строгой перепроверкой порога совпадений
+        fts_expr = _build_fts_expr(exact_ids, word_terms)
         if fts_expr:
             try:
                 fts_rows = conn.execute(
@@ -1059,27 +1212,28 @@ def search_docs(
                     ORDER BY bm25_rank ASC
                     LIMIT ?
                     """,
-                    (fts_expr, max(limit * 6, 30)),
+                    (fts_expr, max(limit * 10, 60)),
                 ).fetchall()
                 for rank_i, r in enumerate(fts_rows, start=1):
+                    hay = f"{r['rel_path']} {r['heading']} {r['content']}".casefold()
+                    eval_score = _evaluate_lexical_match(hay, q_low, exact_ids, word_terms)
+                    if eval_score <= 0.0:
+                        continue
                     cid = int(r["id"])
                     chunk_meta[cid] = dict(r)
-                    hay = f"{r['rel_path']} {r['heading']} {r['content']}".casefold()
-                    matched_stems = sum(1 for st in stems if st in hay)
-                    exact_bonus = 2.0 if q_low in hay else 0.0
-                    lex_scores[cid] = (1.0 / (10.0 + rank_i)) + matched_stems * 0.6 + exact_bonus
+                    lex_scores[cid] = (1.0 / (10.0 + rank_i)) + eval_score
             except sqlite3.OperationalError:
                 pass
 
-        # 2. Кириллический / регистронезависимый фолбэк (если FTS5 нашёл мало или пропустил падежи/подстроки)
-        if len(lex_scores) < limit * 2 and stems:
+        # 2. Кириллический / регистронезависимый фолбэк с тем же строгим порогом
+        if len(lex_scores) < limit:
             scan_rows = conn.execute(
                 """
                 SELECT c.id, c.file_id, c.start_line, c.end_line, c.heading, c.content,
                        rf.path AS file_path, rf.rel_path
                 FROM rag_chunks c
                 JOIN rag_files rf ON rf.id = c.file_id
-                LIMIT 3000
+                LIMIT 4000
                 """
             ).fetchall()
             for r in scan_rows:
@@ -1087,21 +1241,20 @@ def search_docs(
                 if cid in lex_scores:
                     continue
                 hay = f"{r['rel_path']} {r['heading']} {r['content']}".casefold()
-                hits = sum(1 for st in stems if st in hay)
-                if hits > 0 or q_low in hay:
+                eval_score = _evaluate_lexical_match(hay, q_low, exact_ids, word_terms)
+                if eval_score > 0.0:
                     chunk_meta[cid] = dict(r)
-                    exact_bonus = 2.0 if q_low in hay else 0.0
-                    lex_scores[cid] = hits * 0.55 + exact_bonus
+                    lex_scores[cid] = eval_score
 
         lex_ordered = [cid for cid, _ in sorted(lex_scores.items(), key=lambda kv: kv[1], reverse=True)]
         lex_rank_map = {cid: idx for idx, cid in enumerate(lex_ordered, start=1)}
 
-        # 3. Опциональный векторный слой (Ollama embeddings + RRF)
+        # 3. Опциональный векторный слой (не подтягиваем векторный шум, если искался точный код/токен)
         vec_rank_map: dict[int, int] = {}
         active_embed_model = ""
         mode = "fts5"
 
-        if use_embeddings:
+        if use_embeddings and not exact_ids:
             emb_model_row = conn.execute(
                 "SELECT embedding_model FROM rag_chunks WHERE embedding_json != '' GROUP BY embedding_model ORDER BY COUNT(*) DESC LIMIT 1"
             ).fetchone()
@@ -1129,7 +1282,7 @@ def search_docs(
                         except json.JSONDecodeError:
                             continue
                         sim = _cosine_similarity(q_vec, v)
-                        if sim > 0.25:
+                        if sim >= 0.45:
                             cid = int(r["id"])
                             if cid not in chunk_meta:
                                 chunk_meta[cid] = dict(r)
@@ -1137,7 +1290,6 @@ def search_docs(
                     sim_pairs.sort(key=lambda kv: kv[1], reverse=True)
                     vec_rank_map = {cid: idx for idx, (cid, _) in enumerate(sim_pairs[: max(limit * 5, 25)], start=1)}
 
-    # Объединение через Reciprocal Rank Fusion (RRF)
     candidate_ids = set(lex_rank_map.keys()) | set(vec_rank_map.keys())
     scored: list[tuple[int, float, str]] = []
     k_rrf = 30.0
@@ -1167,7 +1319,7 @@ def search_docs(
                 "end_line": int(meta["end_line"]),
                 "heading": str(meta.get("heading", "")),
                 "content": content,
-                "snippet": _make_snippet(content, terms),
+                "snippet": _make_snippet(content, exact_ids, word_terms),
                 "score": round(score, 4),
                 "match_type": match_type,
                 "citation": f"{meta['rel_path']}:{meta['start_line']}-{meta['end_line']}",

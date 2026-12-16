@@ -408,7 +408,7 @@
   <section class="tab-view" id="tab-rag">
     <div class="card">
       <div class="card-head">
-        <h2>Локальная база знаний (RAG · SQLite FTS5 + опциональные эмбеддинги)</h2>
+        <h2>Локальная база знаний (RAG · Профиль + C:\dev минус чёрный список)</h2>
         <div class="btn-row">
           <button class="btn-sec" id="rag-refresh-btn" type="button">Обновить статус</button>
           <button class="btn-primary" id="rag-reindex-btn" type="button">Обновить индекс</button>
@@ -417,22 +417,37 @@
       <div class="kpi-grid" id="rag-kpi-grid"></div>
       <div id="rag-status-box" style="margin-bottom: 12px;"></div>
 
-      <div class="sort-controls">
-        <input id="rag-folder-input" type="text" placeholder="Путь к папке (например C:\dev\Antigravity или Documents)..." />
-        <button class="btn-ok" id="rag-add-folder-btn" type="button">+ Добавить папку</button>
+      <div class="table-wrap" style="margin-bottom: 14px;">
+        <h3>Зоны сканирования (как Проводник по твоим папкам)</h3>
+        <div id="rag-roots-list" class="btn-row"></div>
       </div>
-      <div class="btn-row" id="rag-suggested-row" style="margin-bottom: 12px;"></div>
 
       <div class="table-wrap" style="margin-bottom: 14px;">
-        <h3>Папки в белом списке</h3>
+        <h3>Системный чёрный список (всегда защищён)</h3>
+        <ul id="rag-sys-bl-list" style="margin: 0; padding-left: 18px; font-size: 13px; color: var(--muted); line-height: 1.6;"></ul>
+      </div>
+
+      <div class="sort-controls">
+        <input id="rag-bl-input" type="text" placeholder="Исключить папку по имени (например Downloads, OneDrive) или полному пути..." />
+        <button class="btn-warn" id="rag-add-bl-btn" type="button">+ В чёрный список</button>
+      </div>
+      <div class="btn-row" style="margin-bottom: 12px;">
+        <span class="muted-note" style="margin: 0;">Быстро исключить:</span>
+        <button class="chip rag-bl-quick" type="button" data-pat="Downloads">Downloads</button>
+        <button class="chip rag-bl-quick" type="button" data-pat="OneDrive">OneDrive</button>
+        <button class="chip rag-bl-quick" type="button" data-pat="WPS Cloud Files">WPS Cloud Files</button>
+      </div>
+
+      <div class="table-wrap" style="margin-bottom: 14px;">
+        <h3>Твой чёрный список исключений</h3>
         <table>
-          <thead><tr><th>Название</th><th>Путь</th><th>Файлов</th><th>Чанков</th><th>Обновлено</th><th></th></tr></thead>
-          <tbody id="rag-folders-tbody"><tr><td colspan="6">Откройте вкладку для загрузки...</td></tr></tbody>
+          <thead><tr><th>Исключение</th><th>Тип</th><th>Добавлено</th><th></th></tr></thead>
+          <tbody id="rag-bl-tbody"><tr><td colspan="4">Откройте вкладку для загрузки...</td></tr></tbody>
         </table>
       </div>
 
       <div class="muted-note">
-        Приватность и форматы: индексируются только текстовые файлы, заметки (.md, .txt), Word (.docx) и код (.py, .sql, .json и др.). Формат .pdf подхватится сам при установке pypdf. Никогда не индексируются .env, ключи (.pem, .key, id_rsa, .ssh), базы данных (.db, .sqlite), клиентские таблицы (.xlsx, .xls, .csv, project_clients), reg_backups, .git, .venv и системные папки Windows.
+        Форматы: текст и заметки (.md, .txt), Word (.docx), код и конфиги (.py, .sql, .json и др.); .pdf подхватится сам при установке pypdf. Облачные заглушки OneDrive и системные junction-ссылки Windows автоматически пропускаются.
       </div>
     </div>
 
@@ -454,8 +469,8 @@
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Файл</th><th>Папка</th><th>Формат</th><th>Чанков</th><th>Индексация</th></tr></thead>
-          <tbody id="rag-recent-tbody"><tr><td colspan="5">Нажмите «Обновить индекс», чтобы проиндексировать выбранные папки.</td></tr></tbody>
+          <thead><tr><th>Файл</th><th>Корень</th><th>Формат</th><th>Чанков</th><th>Индексация</th></tr></thead>
+          <tbody id="rag-recent-tbody"><tr><td colspan="5">Нажмите «Обновить индекс», чтобы проиндексировать твой профиль и C:\dev.</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -492,10 +507,11 @@
     const ragToggleLabel = document.getElementById("rag-toggle-label");
     const ragKpiGrid = document.getElementById("rag-kpi-grid");
     const ragStatusBox = document.getElementById("rag-status-box");
-    const ragFolderInput = document.getElementById("rag-folder-input");
-    const ragAddFolderBtn = document.getElementById("rag-add-folder-btn");
-    const ragSuggestedRow = document.getElementById("rag-suggested-row");
-    const ragFoldersTbody = document.getElementById("rag-folders-tbody");
+    const ragRootsList = document.getElementById("rag-roots-list");
+    const ragSysBlList = document.getElementById("rag-sys-bl-list");
+    const ragBlInput = document.getElementById("rag-bl-input");
+    const ragAddBlBtn = document.getElementById("rag-add-bl-btn");
+    const ragBlTbody = document.getElementById("rag-bl-tbody");
     const ragRecentTbody = document.getElementById("rag-recent-tbody");
     const ragRefreshBtn = document.getElementById("rag-refresh-btn");
     const ragReindexBtn = document.getElementById("rag-reindex-btn");
@@ -1475,12 +1491,14 @@
     function renderRagStatus(st) {
       if (!st) return;
       ragKpiGrid.innerHTML = "";
+      const roots = st.scan_roots || [];
+      const userBl = st.user_blacklist || [];
       const kpis = [
-        { label: "Папок в базе", val: `${st.folders_count || 0}`, sub: "Белый список" },
+        { label: "Область охвата", val: `${roots.length} зон(ы)`, sub: "Профиль + C:\\dev (чёрный список)" },
         { label: "Файлов в индексе", val: `${st.files_count || 0}`, sub: st.last_indexed_at ? `Обновлено: ${st.last_indexed_at}` : "Ещё не индексировано" },
         { label: "Фрагментов (чанков)", val: `${st.chunks_count || 0}`, sub: st.embedded_chunks > 0 ? `С векторами: ${st.embedded_chunks}` : "Полнотекстовый FTS5" },
-        { label: "Режим поиска", val: st.search_mode || "FTS5 + русский", sub: st.embed_model ? `Ollama: ${st.embed_model}` : "Опц.: ollama pull bge-m3" },
-        { label: "Поддержка PDF", val: st.pdf_available ? "Доступна (pypdf)" : "Опционально", sub: st.pdf_available ? "PDF индексируются" : "Word .docx и текст работают сразу" },
+        { label: "Свои исключения", val: `${userBl.length}`, sub: "Системные + секреты защищены" },
+        { label: "Режим поиска", val: st.search_mode || "FTS5 + русский", sub: st.pdf_available ? "PDF доступен (pypdf)" : "Текст + .docx сразу; PDF опц." },
       ];
       kpis.forEach((k) => {
         const card = document.createElement("div");
@@ -1492,57 +1510,45 @@
         ragKpiGrid.appendChild(card);
       });
 
-      ragSuggestedRow.innerHTML = "";
-      const sug = st.suggested_folders || [];
-      if (sug.length > 0) {
-        const lbl = document.createElement("span");
-        lbl.className = "muted-note";
-        lbl.style.margin = "0";
-        lbl.textContent = "Быстрый выбор:";
-        ragSuggestedRow.appendChild(lbl);
-        sug.forEach((item) => {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "chip";
-          btn.textContent = `+ ${item.label}`;
-          btn.title = item.path;
-          btn.addEventListener("click", () => {
-            ragFolderInput.value = item.path;
-          });
-          ragSuggestedRow.appendChild(btn);
-        });
-      }
+      ragRootsList.innerHTML = "";
+      roots.forEach((r) => {
+        const tag = document.createElement("span");
+        tag.className = "source-tag";
+        tag.textContent = `${r.label}: ${r.path}`;
+        ragRootsList.appendChild(tag);
+      });
 
-      ragFoldersTbody.innerHTML = "";
-      const folders = st.folders || [];
-      if (folders.length === 0) {
-        ragFoldersTbody.innerHTML = `<tr><td colspan="6">Папок пока нет. Добавьте папку выше (например C:\\dev\\Antigravity).</td></tr>`;
+      ragSysBlList.innerHTML = "";
+      (st.system_blacklist || []).forEach((line) => {
+        const li = document.createElement("li");
+        li.textContent = line;
+        ragSysBlList.appendChild(li);
+      });
+
+      ragBlTbody.innerHTML = "";
+      if (userBl.length === 0) {
+        ragBlTbody.innerHTML = `<tr><td colspan="4">Пользовательских исключений нет (действует только системный чёрный список).</td></tr>`;
       } else {
-        folders.forEach((f) => {
+        userBl.forEach((rule) => {
           const tr = document.createElement("tr");
           const td1 = document.createElement("td");
-          td1.textContent = f.label || f.path;
+          td1.textContent = rule.pattern;
           const td2 = document.createElement("td");
-          td2.className = "sub-cell";
-          td2.textContent = f.path + (f.exists ? "" : " (папка не найдена)");
+          td2.textContent = rule.kind === "path" ? "Путь папки" : "Имя папки";
           const td3 = document.createElement("td");
-          td3.textContent = String(f.file_count || 0);
+          td3.className = "sub-cell";
+          td3.textContent = rule.added_at || "";
           const td4 = document.createElement("td");
-          td4.textContent = String(f.chunk_count || 0);
-          const td5 = document.createElement("td");
-          td5.className = "sub-cell";
-          td5.textContent = f.last_indexed_at || "—";
-          const td6 = document.createElement("td");
           const delBtn = document.createElement("button");
           delBtn.type = "button";
           delBtn.className = "btn-sec";
           delBtn.style.padding = "3px 9px";
           delBtn.style.fontSize = "12px";
           delBtn.textContent = "Убрать";
-          delBtn.addEventListener("click", () => deleteRagFolder(f.id));
-          td6.appendChild(delBtn);
-          tr.append(td1, td2, td3, td4, td5, td6);
-          ragFoldersTbody.appendChild(tr);
+          delBtn.addEventListener("click", () => deleteRagBlacklist(rule.id));
+          td4.appendChild(delBtn);
+          tr.append(td1, td2, td3, td4);
+          ragBlTbody.appendChild(tr);
         });
       }
 
@@ -1558,7 +1564,7 @@
           td1.title = rf.path;
           const td2 = document.createElement("td");
           td2.className = "sub-cell";
-          td2.textContent = rf.folder_label || "";
+          td2.textContent = rf.root_path || "";
           const td3 = document.createElement("td");
           td3.textContent = rf.ext || "";
           const td4 = document.createElement("td");
@@ -1586,44 +1592,51 @@
       }
     }
 
-    async function deleteRagFolder(folderId) {
-      const res = await fetch("/api/rag/folders/delete", {
+    async function deleteRagBlacklist(ruleId) {
+      const res = await fetch("/api/rag/blacklist/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: folderId }),
+        body: JSON.stringify({ id: ruleId }),
       });
       const data = await res.json();
       if (data.status) renderRagStatus(data.status);
       if (!res.ok) setRagMessage("err", (data.result && data.result.error) || data.error || "Ошибка удаления");
-      else setRagMessage("ok", (data.result && data.result.message) || "Папка удалена.");
+      else setRagMessage("ok", (data.result && data.result.message) || "Правило удалено. Нажмите «Обновить индекс», чтобы проиндексировать папку.");
     }
 
-    ragAddFolderBtn.addEventListener("click", async () => {
-      const pathVal = ragFolderInput.value.trim();
-      if (!pathVal) {
-        setRagMessage("warn", "Введите путь к папке или выберите быстрый чип ниже.");
+    ragAddBlBtn.addEventListener("click", async () => {
+      const pat = ragBlInput.value.trim();
+      if (!pat) {
+        setRagMessage("warn", "Введите имя папки (например Downloads) или полный путь для исключения.");
         return;
       }
-      ragAddFolderBtn.disabled = true;
+      ragAddBlBtn.disabled = true;
       try {
-        const res = await fetch("/api/rag/folders/add", {
+        const res = await fetch("/api/rag/blacklist/add", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: pathVal }),
+          body: JSON.stringify({ pattern: pat }),
         });
         const data = await res.json();
         if (data.status) renderRagStatus(data.status);
         if (!res.ok) {
-          setRagMessage("err", (data.result && data.result.error) || data.error || "Не удалось добавить папку");
+          setRagMessage("err", (data.result && data.result.error) || data.error || "Не удалось добавить исключение");
         } else {
-          ragFolderInput.value = "";
-          setRagMessage("ok", (data.result && data.result.message) || "Папка добавлена. Нажмите «Обновить индекс».");
+          ragBlInput.value = "";
+          setRagMessage("ok", (data.result && data.result.message) || "Исключение добавлено.");
         }
       } catch (err) {
         setRagMessage("err", "Ошибка: " + err.message);
       } finally {
-        ragAddFolderBtn.disabled = false;
+        ragAddBlBtn.disabled = false;
       }
+    });
+
+    document.querySelectorAll(".rag-bl-quick").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        ragBlInput.value = btn.dataset.pat || "";
+        ragBlInput.focus();
+      });
     });
 
     ragRefreshBtn.addEventListener("click", () => loadRagStatus(true));
@@ -1631,7 +1644,7 @@
     ragReindexBtn.addEventListener("click", async () => {
       ragReindexBtn.disabled = true;
       ragReindexBtn.textContent = "Индексирую...";
-      setRagMessage("warn", "Идёт инкрементальная индексация документов (секреты и бинарники автоматически пропускаются)...");
+      setRagMessage("warn", "Идёт инкрементальная индексация (Профиль + C:\\dev минус чёрный список)...");
       try {
         const res = await fetch("/api/rag/reindex", {
           method: "POST",
@@ -1645,8 +1658,9 @@
           setRagMessage("err", data.error || "Ошибка индексации");
         } else {
           let msg = `Готово за ${r.duration_sec} сек: проиндексировано ${r.indexed}, без изменений ${r.unchanged}, удалено ${r.removed}. Всего в базе: ${r.files_total} файлов (${r.chunks_total} чанков). Режим: ${r.search_mode}.`;
-          if (r.skipped_secret > 0) msg += ` Защищено/пропущено секретных и БД-файлов: ${r.skipped_secret}.`;
-          if (r.skipped_pdf > 0) msg += ` Пропущено PDF (установите pypdf для их чтения): ${r.skipped_pdf}.`;
+          if (r.skipped_secret > 0) msg += ` Защищено секретных/БД-файлов: ${r.skipped_secret}.`;
+          if (r.skipped_cloud > 0) msg += ` Пропущено облачных заглушек OneDrive: ${r.skipped_cloud}.`;
+          if (r.skipped_pdf > 0) msg += ` Пропущено PDF (поставьте pypdf): ${r.skipped_pdf}.`;
           setRagMessage("ok", msg);
         }
       } catch (err) {

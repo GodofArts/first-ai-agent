@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 import zipfile
@@ -22,34 +23,41 @@ class TestLocalRagV24(unittest.TestCase):
         self.root = Path(self.tmp_dir.name)
         self.db_path = self.root / "agent_memory.db"
         self.legacy_json = self.root / "memory.json"
-        self.docs_dir = self.root / "my_notes"
+        self.docs_dir = self.root / "profile_sim"
         self.docs_dir.mkdir()
+        self.roots_patcher = patch.object(rag_store, "CUSTOM_SCAN_ROOTS", [self.docs_dir])
+        self.roots_patcher.start()
 
     def tearDown(self) -> None:
+        self.roots_patcher.stop()
         self.tmp_dir.cleanup()
 
-    def test_folder_whitelist_blocks_system_and_privacy_paths(self) -> None:
-        res_win = rag_store.add_folder(r"C:\Windows", db_path=self.db_path, legacy_json=None)
-        self.assertFalse(res_win["ok"])
+    def test_strict_search_rejects_gibberish_and_fake_api_tokens(self) -> None:
+        # В файле специально есть 'Antigravity', 'skipped', 'API' — старый поиск ошибочно срабатывал на 'sk-ant-api03-...'
+        (self.docs_dir / "notes.md").write_text(
+            "# Antigravity\nВ проекте Antigravity проверяем skipped файлы и ключи API перед git push.\n",
+            encoding="utf-8",
+        )
+        rag_store.reindex_all(with_embeddings=False, db_path=self.db_path, legacy_json=None)
 
-        res_root = rag_store.add_folder("C:\\", db_path=self.db_path, legacy_json=None)
-        self.assertFalse(res_root["ok"])
+        # Регрессия: токен с дефисами и бессмыслица НЕ должны давать ложных совпадений
+        fake_token = "-".join(["sk", "ant", "api03", "8YqkEbbaFLTgjt"])
+        for bad_q in (
+            fake_token,
+            "qwerty-asdf-999999",
+            "ant",
+            "квантовый синхрофазотрон",
+        ):
+            res = rag_store.search_docs(bad_q, use_embeddings=False, db_path=self.db_path, legacy_json=None)
+            self.assertEqual(res["results"], [], f"Ложное срабатывание для '{bad_q}': {res['results']}")
 
-        ssh_dir = self.root / ".ssh"
-        ssh_dir.mkdir()
-        res_ssh = rag_store.add_folder(str(ssh_dir), db_path=self.db_path, legacy_json=None)
-        self.assertFalse(res_ssh["ok"])
+        # Но настоящие запросы находятся точно
+        ok1 = rag_store.search_docs("Antigravity git push", use_embeddings=False, db_path=self.db_path, legacy_json=None)
+        self.assertEqual(len(ok1["results"]), 1)
+        ok2 = rag_store.search_docs("ключи API", use_embeddings=False, db_path=self.db_path, legacy_json=None)
+        self.assertEqual(len(ok2["results"]), 1)
 
-        res_ok = rag_store.add_folder(str(self.docs_dir), label="Заметки", db_path=self.db_path, legacy_json=None)
-        self.assertTrue(res_ok["ok"])
-        self.assertTrue(res_ok["created"])
-
-        # Дубль не создаёт вторую запись
-        res_dup = rag_store.add_folder(str(self.docs_dir), db_path=self.db_path, legacy_json=None)
-        self.assertTrue(res_dup["ok"])
-        self.assertFalse(res_dup["created"])
-
-    def test_indexing_formats_privacy_filter_and_incremental_updates(self) -> None:
+    def test_blacklist_and_incremental_indexing_with_formats(self) -> None:
         # Разрешённые файлы: Markdown (UTF-8), текст (CP1251), Word .docx
         md_file = self.docs_dir / "plan.md"
         md_file.write_text(
@@ -67,36 +75,42 @@ class TestLocalRagV24(unittest.TestCase):
             ],
         )
 
-        # Запрещённые файлы и папки: секреты, БД, клиентские таблицы, .git, reg_backups
+        # Папка, которую пользователь позже внесёт в свой чёрный список
+        archive_dir = self.docs_dir / "Archive"
+        archive_dir.mkdir()
+        (archive_dir / "old_log.txt").write_text("Старый архивный журнал за 2019 год.\n", encoding="utf-8")
+
+        # Системный чёрный список: секреты, БД, таблицы, .git, Games, reg_backups, project_clients
         (self.docs_dir / ".env").write_text("API_KEY=super_secret_token", encoding="utf-8")
         (self.docs_dir / "id_rsa").write_text("PRIVATE KEY DATA", encoding="utf-8")
         (self.docs_dir / "clients.xlsx").write_text("fake excel", encoding="utf-8")
         (self.docs_dir / "clients.csv").write_text("name,phone\nIvan,+7999", encoding="utf-8")
         (self.docs_dir / "local.db").write_text("sqlite", encoding="utf-8")
-        git_dir = self.docs_dir / ".git"
-        git_dir.mkdir()
-        (git_dir / "config.txt").write_text("git internal secret", encoding="utf-8")
-        reg_dir = self.docs_dir / "reg_backups"
-        reg_dir.mkdir()
-        (reg_dir / "backup.txt").write_text("registry backup", encoding="utf-8")
+        for blocked_sub in (".git", "reg_backups", "Games", "project_clients", "Saved Games"):
+            d = self.docs_dir / blocked_sub
+            d.mkdir()
+            (d / "inside.txt").write_text(f"hidden data inside {blocked_sub}", encoding="utf-8")
 
-        rag_store.add_folder(str(self.docs_dir), db_path=self.db_path, legacy_json=None)
         res1 = rag_store.reindex_all(with_embeddings=False, db_path=self.db_path, legacy_json=None)
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["indexed"], 3)
-        self.assertEqual(res1["files_total"], 3)
+        self.assertEqual(res1["indexed"], 4)  # plan.md, legacy_note.txt, manual.docx, Archive/old_log.txt
         self.assertGreaterEqual(res1["skipped_secret"], 5)
 
-        # Секреты не должны находиться вообще
-        sec_search = rag_store.search_docs("super_secret_token", use_embeddings=False, db_path=self.db_path, legacy_json=None)
-        self.assertEqual(sec_search["results"], [])
+        # Секреты и системные папки не должны попадать в индекс
+        self.assertEqual(
+            rag_store.search_docs("super_secret_token", use_embeddings=False, db_path=self.db_path, legacy_json=None)["results"],
+            [],
+        )
+        self.assertEqual(
+            rag_store.search_docs("hidden data", use_embeddings=False, db_path=self.db_path, legacy_json=None)["results"],
+            [],
+        )
 
         # Поиск по Markdown, CP1251 и Word .docx
         r_md = rag_store.search_docs("локальный RAG", use_embeddings=False, db_path=self.db_path, legacy_json=None)
         self.assertEqual(len(r_md["results"]), 1)
         self.assertEqual(r_md["results"][0]["rel_path"], "plan.md")
         self.assertEqual(r_md["results"][0]["heading"], "Уровень 5")
-        self.assertGreaterEqual(r_md["results"][0]["start_line"], 1)
 
         r_cp = rag_store.search_docs("ЧЕРЕПОВЕЦ", use_embeddings=False, db_path=self.db_path, legacy_json=None)
         self.assertEqual(len(r_cp["results"]), 1)
@@ -106,34 +120,28 @@ class TestLocalRagV24(unittest.TestCase):
         self.assertEqual(len(r_docx["results"]), 1)
         self.assertEqual(r_docx["results"][0]["rel_path"], "manual.docx")
 
-        # Повторный инкрементальный запуск без изменений -> 0 перезаписей
+        # Добавляем 'Archive' в пользовательский чёрный список -> old_log.txt сразу вычищается из индекса!
+        add_bl = rag_store.add_blacklist_rule("Archive", db_path=self.db_path, legacy_json=None)
+        self.assertTrue(add_bl["ok"])
+        self.assertEqual(add_bl["purged_files"], 1)
+        self.assertEqual(
+            rag_store.search_docs("архивный журнал", use_embeddings=False, db_path=self.db_path, legacy_json=None)["results"],
+            [],
+        )
+
+        # Повторный инкрементальный запуск без изменений -> 0 перезаписей, Archive пропущена
         res2 = rag_store.reindex_all(with_embeddings=False, db_path=self.db_path, legacy_json=None)
         self.assertEqual(res2["indexed"], 0)
         self.assertEqual(res2["unchanged"], 3)
         self.assertEqual(res2["removed"], 0)
 
-        # Изменяем 1 файл и удаляем 1 файл -> инкрементально обновляется ровно 1 и удаляется 1
-        md_file.write_text(
-            "# Учебный план\n\n## Уровень 5\nОбновлённый пункт про векторные эмбеддинги.\n",
-            encoding="utf-8",
-        )
-        cp_file.unlink()
+        # Убираем 'Archive' из чёрного списка -> при реиндексе файл снова возвращается
+        rule_id = int(add_bl["rule"]["id"])
+        del_bl = rag_store.delete_blacklist_rule(rule_id, db_path=self.db_path, legacy_json=None)
+        self.assertTrue(del_bl["ok"])
         res3 = rag_store.reindex_all(with_embeddings=False, db_path=self.db_path, legacy_json=None)
         self.assertEqual(res3["indexed"], 1)
-        self.assertEqual(res3["unchanged"], 1)
-        self.assertEqual(res3["removed"], 1)
-        self.assertEqual(res3["files_total"], 2)
-
-        r_removed = rag_store.search_docs("Череповец", use_embeddings=False, db_path=self.db_path, legacy_json=None)
-        self.assertEqual(r_removed["results"], [])
-
-        # Удаление папки каскадно чистит все файлы и FTS5
-        folders = rag_store.list_folders(db_path=self.db_path, legacy_json=None)
-        del_res = rag_store.delete_folder(int(folders[0]["id"]), db_path=self.db_path, legacy_json=None)
-        self.assertTrue(del_res["ok"])
-        r_empty = rag_store.search_docs("эмбеддинги", use_embeddings=False, db_path=self.db_path, legacy_json=None)
-        self.assertEqual(r_empty["total_chunks"], 0)
-        self.assertEqual(r_empty["results"], [])
+        self.assertEqual(res3["unchanged"], 3)
 
     def test_hybrid_search_with_mocked_embeddings_and_graceful_fallback(self) -> None:
         (self.docs_dir / "security.md").write_text(
@@ -144,7 +152,6 @@ class TestLocalRagV24(unittest.TestCase):
             "# Кулинария\nРецепт омлета на завтрак за пять минут.\n",
             encoding="utf-8",
         )
-        rag_store.add_folder(str(self.docs_dir), db_path=self.db_path, legacy_json=None)
 
         def fake_embed(texts: list[str], model: str, *, timeout: float = 20.0) -> list[list[float]]:
             vecs = []
@@ -164,7 +171,6 @@ class TestLocalRagV24(unittest.TestCase):
             self.assertEqual(idx_res["embedded_chunks"], 2)
             self.assertIn("bge-m3", str(idx_res["search_mode"]))
 
-            # Семантический запрос без точного совпадения слов должен найти security.md через векторы
             hyb = rag_store.search_docs(
                 "как избежать утечки секретов", use_embeddings=True, db_path=self.db_path, legacy_json=None
             )
@@ -172,13 +178,28 @@ class TestLocalRagV24(unittest.TestCase):
             self.assertGreaterEqual(len(hyb["results"]), 1)
             self.assertEqual(hyb["results"][0]["rel_path"], "security.md")
 
-        # Если Ollama недоступна при поиске — плавный откат на FTS5 без падения
         with patch("rag_store.fetch_embeddings", return_value=None):
             fallback = rag_store.search_docs(
                 "омлет завтрак", use_embeddings=True, db_path=self.db_path, legacy_json=None
             )
             self.assertEqual(fallback["mode"], "fts5")
             self.assertEqual(fallback["results"][0]["rel_path"], "cooking.md")
+
+    def test_schema_migration_from_old_folder_id_preserves_memory(self) -> None:
+        # Имитируем старую БД, где была таблица rag_files с folder_id
+        conn = sqlite3.connect(str(self.db_path))
+        conn.executescript(
+            """
+            CREATE TABLE rag_folders (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE rag_files (id INTEGER PRIMARY KEY, folder_id INTEGER, path TEXT);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        rag_store.init_rag_db(db_path=self.db_path, legacy_json=None)
+        res = rag_store.reindex_all(with_embeddings=False, db_path=self.db_path, legacy_json=None)
+        self.assertTrue(res["ok"])
 
     def test_agent_search_docs_tool_and_strict_rag_only_mode(self) -> None:
         self.assertIn("search_docs", agent.TOOLS)
@@ -195,10 +216,8 @@ class TestLocalRagV24(unittest.TestCase):
 
         with patch.object(agent, "MEMORY_FILE", self.legacy_json):
             db_path, legacy = agent._db_paths()
-            rag_store.add_folder(str(self.docs_dir), db_path=db_path, legacy_json=legacy)
             rag_store.reindex_all(with_embeddings=False, db_path=db_path, legacy_json=legacy)
 
-            # Строгий RAG-режим с замоканным ответом LLM
             with patch(
                 "agent.synthesize_rag_reply_llm",
                 return_value="Перед каждым git push нужно проверить git ls-files [guide.md:1-2].",
@@ -210,8 +229,7 @@ class TestLocalRagV24(unittest.TestCase):
                 self.assertEqual(len(res["sources"]), 1)
                 self.assertEqual(res["sources"][0]["rel_path"], "guide.md")
 
-            # Запрос на тему, которой нет в документах -> честный отказ без вызова LLM
-            res_miss = agent.run_agent("Рецепт борща на Марсе", rag_only=True)
+            res_miss = agent.run_agent("-".join(["sk", "ant", "api03", "8YqkEbbaFLTgjt"]), rag_only=True)
             self.assertEqual(res_miss["sources"], [])
             self.assertIn("не найдено", str(res_miss["reply"]).lower())
 

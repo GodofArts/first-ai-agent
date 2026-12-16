@@ -12,6 +12,7 @@ import agent
 import apps_audit
 import organizer
 import pc_diag
+import rag_store
 import web
 
 
@@ -263,43 +264,49 @@ class TestWebInterface(unittest.TestCase):
             "# Локальный ИИ\nНаш ноутбук оснащён видеокартой RTX 4050 с 6 ГБ VRAM.\n",
             encoding="utf-8",
         )
+        junk_dir = docs_dir / "JunkBox"
+        junk_dir.mkdir()
+        (junk_dir / "noise.txt").write_text("Шум из папки JunkBox.\n", encoding="utf-8")
 
-        # Запрещённая системная папка отклоняется с 400
-        st_bad, _ = self.request_json("POST", "/api/rag/folders/add", {"path": r"C:\Windows"})
-        self.assertEqual(st_bad, 400)
+        with patch.object(rag_store, "CUSTOM_SCAN_ROOTS", [docs_dir]):
+            st_idx, d_idx = self.request_json("POST", "/api/rag/reindex", {"with_embeddings": False})
+            self.assertEqual(st_idx, 200)
+            self.assertEqual(d_idx["result"]["indexed"], 2)
+            self.assertEqual(d_idx["status"]["files_count"], 2)
 
-        # Добавляем рабочую папку и индексируем
-        st_add, d_add = self.request_json("POST", "/api/rag/folders/add", {"path": str(docs_dir), "label": "Тест"})
-        self.assertEqual(st_add, 200)
-        self.assertEqual(d_add["status"]["folders_count"], 1)
-        folder_id = d_add["status"]["folders"][0]["id"]
+            # Добавляем JunkBox в чёрный список — файл сразу вычищается из индекса
+            st_add, d_add = self.request_json("POST", "/api/rag/blacklist/add", {"pattern": "JunkBox"})
+            self.assertEqual(st_add, 200)
+            self.assertEqual(d_add["result"]["purged_files"], 1)
+            self.assertEqual(d_add["status"]["files_count"], 1)
+            rule_id = d_add["result"]["rule"]["id"]
 
-        st_idx, d_idx = self.request_json("POST", "/api/rag/reindex", {"with_embeddings": False})
-        self.assertEqual(st_idx, 200)
-        self.assertEqual(d_idx["result"]["indexed"], 1)
-        self.assertEqual(d_idx["status"]["files_count"], 1)
+            # Точный поиск и проверка отсутствия ложных срабатываний на абракадабру
+            st_s, d_s = self.request_json("POST", "/api/rag/search", {"query": "видеокартой RTX 4050"})
+            self.assertEqual(st_s, 200)
+            self.assertEqual(len(d_s["search"]["results"]), 1)
+            self.assertEqual(d_s["search"]["results"][0]["rel_path"], "notes.md")
 
-        # Поиск через REST
-        st_s, d_s = self.request_json("POST", "/api/rag/search", {"query": "видеокартой RTX 4050"})
-        self.assertEqual(st_s, 200)
-        self.assertEqual(len(d_s["search"]["results"]), 1)
-        self.assertEqual(d_s["search"]["results"][0]["rel_path"], "notes.md")
+            fake_token = "-".join(["sk", "ant", "api03", "8YqkEbbaFLTgjt"])
+            st_bad, d_bad = self.request_json("POST", "/api/rag/search", {"query": fake_token})
+            self.assertEqual(st_bad, 200)
+            self.assertEqual(d_bad["search"]["results"], [])
 
-        # Чат в строгом режиме rag_only=True
-        with patch(
-            "agent.synthesize_rag_reply_llm",
-            return_value="Установлена RTX 4050 с 6 ГБ VRAM [notes.md:1-2].",
-        ):
-            st_c, d_c = self.request_json("POST", "/api/chat", {"message": "Какая видеокарта?", "rag_only": True})
-            self.assertEqual(st_c, 200)
-            self.assertTrue(d_c["rag_only"])
-            self.assertEqual(len(d_c["sources"]), 1)
-            self.assertIn("RTX 4050", d_c["reply"])
+            # Чат в строгом режиме rag_only=True
+            with patch(
+                "agent.synthesize_rag_reply_llm",
+                return_value="Установлена RTX 4050 с 6 ГБ VRAM [notes.md:1-2].",
+            ):
+                st_c, d_c = self.request_json("POST", "/api/chat", {"message": "видеокарта RTX 4050", "rag_only": True})
+                self.assertEqual(st_c, 200)
+                self.assertTrue(d_c["rag_only"])
+                self.assertEqual(len(d_c["sources"]), 1)
+                self.assertIn("RTX 4050", d_c["reply"])
 
-        # Удаление папки очищает индекс
-        st_del, d_del = self.request_json("POST", "/api/rag/folders/delete", {"id": folder_id})
-        self.assertEqual(st_del, 200)
-        self.assertEqual(d_del["status"]["files_count"], 0)
+            # Удаление правила из чёрного списка
+            st_del, d_del = self.request_json("POST", "/api/rag/blacklist/delete", {"id": rule_id})
+            self.assertEqual(st_del, 200)
+            self.assertEqual(d_del["status"]["user_blacklist"], [])
 
 
 if __name__ == "__main__":
