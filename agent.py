@@ -6,6 +6,7 @@ import urllib.request
 from pathlib import Path
 
 import apps_audit
+import guardian
 import memory_store
 import organizer
 import pc_diag
@@ -181,9 +182,20 @@ def tool_search_docs(query: str = "") -> str:
     return rag_store.format_search_docs_text(res)
 
 
+def _collect_silent_ghosts() -> dict[str, object] | None:
+    try:
+        return guardian.collect_ghost_apps_only()
+    except Exception:
+        return None
+
+
 def tool_perf(_: str = "") -> str:
     snapshot = pc_diag.collect_diagnostics()
-    return pc_diag.format_diagnostics_text(snapshot)
+    text = pc_diag.format_diagnostics_text(snapshot)
+    notice = guardian.format_silent_ghosts_notice(_collect_silent_ghosts())
+    if notice:
+        return f"{text}\n\n{notice}"
+    return text
 
 
 def tool_apps_audit(query: str = "") -> str:

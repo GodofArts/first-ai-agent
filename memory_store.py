@@ -201,6 +201,35 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                 content,
                 tokenize='unicode61'
             );
+            CREATE TABLE IF NOT EXISTS guardian_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'warn',
+                dedup_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                resolved INTEGER NOT NULL DEFAULT 0,
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_guardian_active ON guardian_events(resolved, dedup_key);
+            CREATE INDEX IF NOT EXISTS idx_guardian_created ON guardian_events(created_at DESC);
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER,
+                source TEXT NOT NULL DEFAULT 'ollama',
+                specialist_id TEXT NOT NULL DEFAULT 'general',
+                specialist_name TEXT NOT NULL DEFAULT '',
+                critic_status TEXT NOT NULL DEFAULT 'skipped',
+                steps_count INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                rag_only INTEGER NOT NULL DEFAULT 0,
+                error_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_runs_created ON agent_runs(created_at DESC);
             """
         )
 
@@ -857,3 +886,309 @@ def format_search_history_text(result: dict[str, object]) -> str:
                 snippet = snippet[:177] + "..."
             lines.append(f"  * [{m['created_at']} · {m['session_title']}] {role_ru}: {snippet}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Мета-настройки, Хранитель дома (guardian_events) и Наблюдаемость (agent_runs)
+# ---------------------------------------------------------------------------
+
+OBSERVABILITY_RETENTION_DAYS = 30
+GUARDIAN_SEVERITIES = ("info", "warn", "critical")
+
+
+def get_meta_value(
+    key: str,
+    default: str = "",
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> str:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row is not None else default
+
+
+def set_meta_value(
+    key: str,
+    value: str,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> None:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, str(value)))
+
+
+def record_guardian_event(
+    *,
+    event_type: str,
+    dedup_key: str,
+    title: str,
+    details: str = "",
+    severity: str = "warn",
+    cooldown_minutes: int = 60,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[dict[str, object], bool]:
+    """
+    Записывает событие Хранителя с дедупликацией по dedup_key и cooldown.
+    Возвращает (event_dict, should_notify):
+      - should_notify=True для нового события, при повышении серьёзности до critical,
+        либо если cooldown_minutes уже истёк для нерешённой проблемы.
+    """
+    init_db(db_path, legacy_json)
+    sev = severity if severity in GUARDIAN_SEVERITIES else "warn"
+    now_dt = datetime.datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    sev_rank = {"info": 0, "warn": 1, "critical": 2}
+
+    with _connect(db_path) as conn:
+        existing = conn.execute(
+            """
+            SELECT * FROM guardian_events
+            WHERE dedup_key = ? AND resolved = 0
+            ORDER BY id DESC LIMIT 1
+            """,
+            (dedup_key,),
+        ).fetchone()
+
+        if existing is not None:
+            eid = int(existing["id"])
+            old_sev = str(existing["severity"])
+            old_upd = _parse_dt(str(existing["updated_at"])) or _parse_dt(str(existing["created_at"]))
+            escalated = sev_rank.get(sev, 1) > sev_rank.get(old_sev, 1)
+            cooldown_passed = (
+                old_upd is not None
+                and cooldown_minutes > 0
+                and (now_dt - old_upd).total_seconds() >= cooldown_minutes * 60
+            )
+            should_notify = escalated or cooldown_passed
+            new_acked = 0 if should_notify else int(existing["acknowledged"])
+            new_upd = now_str if should_notify else str(existing["updated_at"])
+            conn.execute(
+                """
+                UPDATE guardian_events
+                SET severity = ?, title = ?, details = ?, acknowledged = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (sev, title.strip(), details.strip(), new_acked, new_upd, eid),
+            )
+            row = conn.execute("SELECT * FROM guardian_events WHERE id = ?", (eid,)).fetchone()
+            return dict(row), should_notify
+
+        cur = conn.execute(
+            """
+            INSERT INTO guardian_events
+                (event_type, severity, dedup_key, title, details, resolved, acknowledged, created_at, updated_at, resolved_at)
+            VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, '')
+            """,
+            (event_type.strip(), sev, dedup_key.strip(), title.strip(), details.strip(), now_str, now_str),
+        )
+        row = conn.execute("SELECT * FROM guardian_events WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row), True
+
+
+def resolve_guardian_events(
+    dedup_key: str,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> int:
+    """Помечает активные события по dedup_key как решённые (проблема исчезла)."""
+    init_db(db_path, legacy_json)
+    now_str = _now_str()
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE guardian_events
+            SET resolved = 1, acknowledged = 1, resolved_at = ?, updated_at = ?
+            WHERE dedup_key = ? AND resolved = 0
+            """,
+            (now_str, now_str, dedup_key),
+        )
+        return int(cur.rowcount)
+
+
+def acknowledge_guardian_events(
+    event_id: int | None = None,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> int:
+    """Помечает одну или все активные тревоги как просмотренные пользователем."""
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        if event_id is not None:
+            cur = conn.execute(
+                "UPDATE guardian_events SET acknowledged = 1 WHERE id = ?",
+                (int(event_id),),
+            )
+        else:
+            cur = conn.execute("UPDATE guardian_events SET acknowledged = 1 WHERE resolved = 0")
+        return int(cur.rowcount)
+
+
+def list_guardian_events(
+    *,
+    only_active: bool = False,
+    only_unacked: bool = False,
+    limit: int = 30,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    clauses: list[str] = []
+    if only_active:
+        clauses.append("resolved = 0")
+    if only_unacked:
+        clauses.append("acknowledged = 0")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM guardian_events {where} ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(limit), 200)),),
+        ).fetchall()
+    out: list[dict[str, object]] = []
+    for r in rows:
+        item = dict(r)
+        item["resolved"] = bool(item.get("resolved", 0))
+        item["acknowledged"] = bool(item.get("acknowledged", 0))
+        out.append(item)
+    return out
+
+
+def record_agent_run(
+    *,
+    session_id: int | None,
+    source: str,
+    specialist_id: str,
+    specialist_name: str,
+    critic_status: str,
+    steps_count: int,
+    latency_ms: int,
+    rag_only: bool = False,
+    error_text: str = "",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    """Сохраняет метрику одного запроса к агенту для панели Наблюдаемости."""
+    init_db(db_path, legacy_json)
+    now_str = _now_str()
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO agent_runs
+                (session_id, source, specialist_id, specialist_name, critic_status,
+                 steps_count, latency_ms, rag_only, error_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                str(source or "ollama")[:40],
+                str(specialist_id or "general")[:40],
+                str(specialist_name or "")[:80],
+                str(critic_status or "skipped")[:40],
+                max(0, int(steps_count)),
+                max(0, int(latency_ms)),
+                1 if rag_only else 0,
+                str(error_text or "")[:300],
+                now_str,
+            ),
+        )
+        row = conn.execute("SELECT * FROM agent_runs WHERE id = ?", (cur.lastrowid,)).fetchone()
+    item = dict(row)
+    item["rag_only"] = bool(item.get("rag_only", 0))
+    return item
+
+
+def prune_observability(
+    days: int = OBSERVABILITY_RETENTION_DAYS,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, int]:
+    """Удаляет записи Наблюдаемости (agent_runs и решённые guardian_events) старше N дней."""
+    init_db(db_path, legacy_json)
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=max(1, int(days)))).strftime("%Y-%m-%d %H:%M:%S")
+    with _connect(db_path) as conn:
+        c1 = conn.execute("DELETE FROM agent_runs WHERE created_at < ?", (cutoff,)).rowcount
+        c2 = conn.execute(
+            "DELETE FROM guardian_events WHERE resolved = 1 AND updated_at < ?",
+            (cutoff,),
+        ).rowcount
+    return {"deleted_runs": int(c1), "deleted_events": int(c2)}
+
+
+def get_observability_summary(
+    *,
+    days: int = OBSERVABILITY_RETENTION_DAYS,
+    runs_limit: int = 25,
+    events_limit: int = 30,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    """Возвращает агрегированную сводку Наблюдаемости и последние записи."""
+    init_db(db_path, legacy_json)
+    cutoff = (datetime.datetime.now() - datetime.timedelta(days=max(1, int(days)))).strftime("%Y-%m-%d %H:%M:%S")
+    with _connect(db_path) as conn:
+        agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_runs,
+                COALESCE(AVG(latency_ms), 0) AS avg_latency_ms,
+                SUM(CASE WHEN error_text != '' OR source = 'rules' THEN 1 ELSE 0 END) AS fallback_or_error_runs,
+                SUM(CASE WHEN critic_status = 'ok' THEN 1 ELSE 0 END) AS critic_ok,
+                SUM(CASE WHEN critic_status = 'fixed' THEN 1 ELSE 0 END) AS critic_fixed,
+                SUM(CASE WHEN critic_status = 'code_only' THEN 1 ELSE 0 END) AS critic_code_only
+            FROM agent_runs
+            WHERE created_at >= ?
+            """,
+            (cutoff,),
+        ).fetchone()
+        spec_rows = conn.execute(
+            """
+            SELECT specialist_id, specialist_name, COUNT(*) AS cnt, ROUND(AVG(latency_ms)) AS avg_ms
+            FROM agent_runs
+            WHERE created_at >= ?
+            GROUP BY specialist_id, specialist_name
+            ORDER BY cnt DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+        run_rows = conn.execute(
+            "SELECT * FROM agent_runs ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(runs_limit), 100)),),
+        ).fetchall()
+
+    events = list_guardian_events(limit=events_limit, db_path=db_path, legacy_json=legacy_json)
+    active_events = [e for e in events if not e["resolved"]]
+
+    runs: list[dict[str, object]] = []
+    for r in run_rows:
+        item = dict(r)
+        item["rag_only"] = bool(item.get("rag_only", 0))
+        runs.append(item)
+
+    return {
+        "retention_days": int(days),
+        "total_runs": int(agg["total_runs"] or 0),
+        "avg_latency_ms": int(round(float(agg["avg_latency_ms"] or 0))),
+        "fallback_or_error_runs": int(agg["fallback_or_error_runs"] or 0),
+        "critic_ok": int(agg["critic_ok"] or 0),
+        "critic_fixed": int(agg["critic_fixed"] or 0),
+        "critic_code_only": int(agg["critic_code_only"] or 0),
+        "active_alerts_count": len(active_events),
+        "by_specialist": [
+            {
+                "id": str(r["specialist_id"]),
+                "name": str(r["specialist_name"] or r["specialist_id"]),
+                "count": int(r["cnt"]),
+                "avg_latency_ms": int(r["avg_ms"] or 0),
+            }
+            for r in spec_rows
+        ],
+        "recent_runs": runs,
+        "recent_events": events,
+    }
