@@ -8,6 +8,7 @@ from pathlib import Path
 import apps_audit
 import guardian
 import llm_adapter
+import mcp_client
 import memory_store
 import organizer
 import pc_diag
@@ -40,7 +41,7 @@ _LAST_LLM_STATS: dict[str, object] = {}
 # Инструменты, после которых агент может осмысленно сделать следующий шаг.
 # ВАЖНО: sort_plan намеренно НЕ включён сюда, чтобы агент никогда не вызывал sort_apply
 # автоматически в том же запросе без явного подтверждения пользователя.
-CHAINABLE_TOOLS = {"find", "files", "read_file"}
+CHAINABLE_TOOLS = {"find", "files", "read_file", "mcp_marts", "mcp_servers"}
 
 BASE_SYSTEM_PROMPT = (
     "Ты маршрутизатор локального ИИ-агента на Windows. Выбери ОДНО действие и верни строго JSON "
@@ -220,6 +221,64 @@ def tool_sort_undo(_: str = "") -> str:
     return organizer.tool_sort_undo(_)
 
 
+def _default_mcp_server_name() -> str:
+    db_path, legacy = _db_paths()
+    servers = memory_store.list_mcp_servers(only_enabled=True, db_path=db_path, legacy_json=legacy)
+    for s in servers:
+        if str(s.get("name", "")).lower() == "krepkiy-oreshek":
+            return str(s["name"])
+    if servers:
+        return str(servers[0]["name"])
+    return "krepkiy-oreshek"
+
+
+def tool_mcp_servers(_: str = "") -> str:
+    db_path, legacy = _db_paths()
+    servers = memory_store.list_mcp_servers(db_path=db_path, legacy_json=legacy)
+    if not servers:
+        return "MCP-серверы не настроены. Добавьте сервер во вкладке «Интеграции и ИИ»."
+    lines = [f"Настроенные MCP-серверы ({len(servers)}):"]
+    for s in servers:
+        st = "вкл" if s.get("enabled") else "выкл"
+        ro = "Read-Only" if s.get("readonly_only") else "RW"
+        pin = "SHA-256 закреплён" if s.get("pinned_schema_sha256") else "схема не закреплена"
+        allowed = ", ".join(str(t) for t in (s.get("allowed_tools") or [])) or "нет"
+        lines.append(
+            f"- {s['name']} [{s['transport']} · {st} · {ro} · статус: {s.get('last_status', 'unverified')} · {pin}] "
+            f"инструменты: {allowed}"
+        )
+    return "\n".join(lines)
+
+
+def tool_mcp_marts(server_name: str = "") -> str:
+    db_path, legacy = _db_paths()
+    target = (server_name or "").strip() or _default_mcp_server_name()
+    try:
+        res = mcp_client.call_mcp_tool(target, "list_marts", {}, db_path=db_path, legacy_json=legacy)
+        return str(res["fenced_text"])
+    except mcp_client.MCPError as err:
+        return f"Ошибка MCP ({target}/list_marts): {err}"
+
+
+def tool_mcp_query(query_arg: str = "") -> str:
+    db_path, legacy = _db_paths()
+    clean = (query_arg or "").strip()
+    if not clean:
+        return "Укажите SQL SELECT-запрос для MCP-инструмента query_readonly."
+    target = _default_mcp_server_name()
+    sql = clean
+    if "::" in clean and not clean.lower().startswith(("select ", "with ")):
+        maybe_srv, maybe_sql = clean.split("::", 1)
+        if maybe_srv.strip() and maybe_sql.strip():
+            target = maybe_srv.strip()
+            sql = maybe_sql.strip()
+    try:
+        res = mcp_client.call_mcp_tool(target, "query_readonly", {"sql": sql}, db_path=db_path, legacy_json=legacy)
+        return str(res["fenced_text"])
+    except mcp_client.MCPError as err:
+        return f"Ошибка MCP ({target}/query_readonly): {err}"
+
+
 TOOLS = {
     "calc": tool_calc,
     "time": tool_time,
@@ -239,6 +298,9 @@ TOOLS = {
     "recall": tool_recall,
     "search_history": tool_search_history,
     "search_docs": tool_search_docs,
+    "mcp_servers": tool_mcp_servers,
+    "mcp_marts": tool_mcp_marts,
+    "mcp_query": tool_mcp_query,
 }
 
 # Строгая JSON Schema для Structured Output в Ollama (GBNF-грамматика на уровне llama.cpp)
@@ -465,6 +527,54 @@ def choose_action_rules(user_text: str, specialist_id: str | None = None) -> tup
         elif any(w in text for w in ("призрак", "удалённые игр", "удаленные игр")):
             query = "призраки"
         return "apps_audit", query
+    if specialist_id == "analytics" or any(
+        kw in text
+        for kw in (
+            "крепкий орешек",
+            "крепкого орешка",
+            "krepkiy-oreshek",
+            "mcp",
+            "витрин",
+            "выручк",
+            "средний чек",
+            "предоплат",
+            "серии двер",
+            "популярные замк",
+        )
+    ):
+        if any(w in text for w in ("что ты умеешь", "кто ты", "чем занимаешься")):
+            return (
+                "answer",
+                "Я Аналитик / MCP. Подключаюсь к внешним MCP-серверам (первый — база «Крепкий Орешек» в режиме "
+                "Read-Only без PII) с проверкой SHA-256 схемы, белым списком инструментов и сверкой всех цифр "
+                "через Детектор вранья. Инструменты: mcp_servers, mcp_marts, mcp_query.",
+            )
+        sql_match = re.search(r"((?:SELECT|WITH)\b.+)", user_text, flags=re.IGNORECASE | re.DOTALL)
+        if sql_match:
+            return "mcp_query", sql_match.group(1).strip()
+        if any(w in text for w in ("сервер", "подключен", "статус mcp")):
+            return "mcp_servers", ""
+        if any(w in text for w in ("витрин", "схем", "таблиц", "список витрин")):
+            return "mcp_marts", ""
+        if any(w in text for w in ("замок", "замк", "доводчик")):
+            return "mcp_query", "SELECT * FROM v_product_locks ORDER BY items_count DESC LIMIT 20"
+        if any(w in text for w in ("отделк", "мдф", "лдсп", "цвет")):
+            return "mcp_query", "SELECT * FROM v_product_finishes ORDER BY items_count DESC LIMIT 20"
+        if any(w in text for w in ("серии", "толщин", "двер")):
+            return "mcp_query", "SELECT * FROM v_product_doors ORDER BY items_count DESC LIMIT 20"
+        if any(w in text for w in ("район", "улиц", "географ", "самовывоз", "черепов")):
+            return "mcp_query", "SELECT * FROM v_geography_districts ORDER BY items_count DESC LIMIT 20"
+        if any(w in text for w in ("предоплат", "аванс")):
+            return "mcp_query", "SELECT * FROM v_prepayment_yearly ORDER BY year"
+        if any(w in text for w in ("b2b", "b2c", "клиент", "повторн")):
+            return "mcp_query", "SELECT * FROM v_client_summary"
+        if any(w in text for w in ("месяц", "помесяч", "сезон")):
+            return "mcp_query", "SELECT year_month, orders_count, total_revenue, avg_order_check FROM v_monthly_kpi ORDER BY year_month DESC LIMIT 12"
+        if any(w in text for w in ("выручк", "заказ", "средний чек", "по годам", "итог", "крепкий орешек", "крепкого орешка")):
+            return "mcp_query", "SELECT year, orders_count, unique_clients, total_revenue, avg_order_check FROM v_yearly_kpi ORDER BY year"
+        if specialist_id == "analytics":
+            return "mcp_servers", ""
+
     if any(word in text for word in ("производительност", "процесс", "автозагрузк", "vram", "видеокарт", "gpu", "температур", "питани")):
         return "perf", ""
     if any(word in text for word in ("диск", "ram", "озу", "процессор", "cpu", "система", "диагностик", "место на")):
@@ -508,6 +618,12 @@ def choose_action_rules(user_text: str, specialist_id: str | None = None) -> tup
             "Я Секретарь памяти Cortex. Веду 3 слоя памяти (Ядро, Уроки из поправок, Заметки с затуханием 30 дней). "
             "Мои инструменты: запомнить факт (remember), записать урок (learn_lesson), удалить (forget), "
             "показать память (recall) и искать по прошлым чатам (search_history).",
+        )
+    if specialist_id == "analytics":
+        return (
+            "answer",
+            "Я Аналитик / MCP. Подключаюсь к внешним MCP-серверам (в т.ч. базе «Крепкий Орешек» в режиме "
+            "Read-Only без PII) с закреплением схемы SHA-256 и сверкой цифр. Инструменты: mcp_servers, mcp_marts, mcp_query.",
         )
     if specialist_id == "general":
         return (

@@ -197,8 +197,8 @@
     }
     .mem-del:hover { color: var(--danger); }
 
-    /* Вкладка ПК и порядок + Вкладка База знаний */
-    #tab-pc, #tab-rag { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
+    /* Вкладка ПК и порядок + Вкладка База знаний + Вкладка Интеграции и ИИ */
+    #tab-pc, #tab-rag, #tab-integrations { flex-direction: column; overflow-y: auto; padding: 20px; gap: 18px; }
     .rag-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
       padding: 6px 20px; border-top: 1px solid rgba(42,36,72,0.7); background: rgba(17,14,32,0.85);
@@ -307,6 +307,7 @@
       <button class="tab-btn active" id="btn-tab-chat" type="button">Чат</button>
       <button class="tab-btn" id="btn-tab-rag" type="button">База знаний</button>
       <button class="tab-btn" id="btn-tab-pc" type="button">ПК и порядок<span class="tab-alert-dot" id="pc-alert-dot"></span></button>
+      <button class="tab-btn" id="btn-tab-integrations" type="button">Интеграции и ИИ</button>
     </div>
     <button class="btn-sec" id="clear-btn" type="button">Новый чат</button>
   </header>
@@ -332,10 +333,10 @@
     <section class="chat-col">
       <div id="messages"></div>
       <div class="chips">
+        <button class="chip" type="button">Покажи выручку Крепкого Орешка по годам</button>
         <button class="chip" type="button">Что в моих документах про Уровень 5 плана обучения?</button>
         <button class="chip" type="button">Проверь производительность ПК, температуру GPU и процессы</button>
         <button class="chip" type="button">Найди в истории, что мы обсуждали про South Park</button>
-        <button class="chip" type="button">Посчитай 18500 * 12</button>
       </div>
       <div class="rag-bar">
         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
@@ -350,6 +351,7 @@
               <option value="pc">Системный инженер (ПК)</option>
               <option value="knowledge">Библиотекарь / Файлы</option>
               <option value="memory">Секретарь / Память</option>
+              <option value="analytics">Аналитик / MCP (БД)</option>
               <option value="general">Общий помощник</option>
             </select>
           </label>
@@ -377,6 +379,7 @@
             <option value="pc">ПК</option>
             <option value="knowledge">База знаний</option>
             <option value="memory">Память</option>
+            <option value="analytics">Аналитик</option>
           </select>
         </div>
         <div class="mem-add-row">
@@ -545,81 +548,6 @@
       </div>
     </div>
 
-    <div class="card" id="llm-adapter-card">
-      <div class="card-head">
-        <h2>Универсальный LLM-адаптер + Шлюз для VS Code / OpenCode / Codex</h2>
-        <div class="btn-row">
-          <button class="btn-sec" id="llm-refresh-btn" type="button">Обновить профили</button>
-          <button class="btn-primary" id="llm-test-active-btn" type="button">Проверить активную модель</button>
-        </div>
-      </div>
-      <div id="llm-status-box" style="margin-bottom: 10px;"></div>
-      <div class="table-wrap" style="margin-bottom: 12px;">
-        <h3>Профили моделей (ключи читаются ТОЛЬКО из .env / переменных среды)</h3>
-        <table>
-          <thead><tr><th>Профиль</th><th>Адаптер</th><th>Модель / Адрес</th><th>Ключ (.env)</th><th>Действия</th></tr></thead>
-          <tbody id="llm-profiles-tbody"><tr><td colspan="5">Загрузка профилей...</td></tr></tbody>
-        </table>
-      </div>
-      <div class="btn-row" id="llm-presets-row" style="margin-bottom: 10px;"></div>
-      <div class="sort-controls" style="margin-bottom: 8px;">
-        <input id="llm-name-input" type="text" placeholder="Название профиля (напр. Magnitude Qwen3.6)" />
-        <select id="llm-provider-select">
-          <option value="ollama">ollama (нативный)</option>
-          <option value="openai_compat">openai_compat (Magnitude / LM Studio / OpenAI / DeepSeek / GitHub)</option>
-          <option value="anthropic">anthropic (Claude API)</option>
-          <option value="gemini">gemini (Google Gemini API)</option>
-        </select>
-        <input id="llm-url-input" type="text" placeholder="Base URL (напр. http://127.0.0.1:8000/v1)" />
-      </div>
-      <div class="sort-controls" style="margin-bottom: 8px;">
-        <input id="llm-model-input" type="text" placeholder="Имя модели (напр. qwen3.6-35b-a3b)" />
-        <input id="llm-env-input" type="text" placeholder="Имя переменной в .env (опционально, напр. OPENAI_API_KEY)" />
-        <button class="btn-ok" id="llm-save-btn" type="button">Сохранить профиль</button>
-      </div>
-      <div class="muted-note" id="llm-gateway-note">
-        Входящий OpenAI-совместимый SSE-шлюз для VS Code (Copilot BYOK / Cline / Continue), OpenCode и Codex CLI:
-        <strong>http://127.0.0.1:8765/v1</strong> (модели: <code>qwen-agent-auto</code>, <code>qwen-agent-pc</code>, <code>qwen-agent-knowledge</code>, <code>qwen-agent-rag</code>).
-      </div>
-    </div>
-
-    <div class="card" id="evals-card">
-      <div class="card-head">
-        <h2>Авто-экзамен качества (Evals · Regression / Capability / pass^k / tok/s)</h2>
-        <div class="btn-row">
-          <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text);">
-            <span>Прогонов (k):</span>
-            <select id="evals-trials-select" style="padding:4px 8px; font-size:12.5px;">
-              <option value="1" selected>1 (быстро)</option>
-              <option value="3">3 (pass@3 / pass^3)</option>
-            </select>
-          </label>
-          <button class="btn-primary" id="evals-run-offline-btn" type="button">Быстрый экзамен (офлайн, 30 кейсов)</button>
-          <button class="btn-warn" id="evals-run-live-btn" type="button">Живой экзамен текущей модели</button>
-        </div>
-      </div>
-      <div id="evals-status-box" style="margin-bottom: 10px;"></div>
-      <div class="table-wrap" style="margin-bottom: 10px;">
-        <h3>История прогонов (сравнение моделей в цифрах)</h3>
-        <table>
-          <thead>
-            <tr>
-              <th>Время</th>
-              <th>Режим</th>
-              <th>Профиль / Модель</th>
-              <th>Итог</th>
-              <th>Regression</th>
-              <th>pass^k</th>
-              <th>p50 / p95</th>
-              <th>Скорость</th>
-            </tr>
-          </thead>
-          <tbody id="evals-history-tbody"><tr><td colspan="8">Запустите экзамен, чтобы увидеть метрики...</td></tr></tbody>
-        </table>
-      </div>
-      <div id="evals-failed-box" class="advice-box" style="display: none;"></div>
-    </div>
-
     <details class="apps-spoiler" id="all-apps-details">
       <summary>
         <span>▸ Показать все установленные приложения Windows (если нужно)</span>
@@ -734,6 +662,146 @@
     </div>
   </section>
 
+  <section class="tab-view" id="tab-integrations">
+    <div class="card" id="mcp-servers-card">
+      <div class="card-head">
+        <h2>MCP-серверы (Внешние инструменты · Read-Only + Schema Pinning SHA-256)</h2>
+        <div class="btn-row">
+          <button class="btn-sec" id="mcp-refresh-btn" type="button">Обновить список</button>
+        </div>
+      </div>
+      <div id="mcp-status-box" style="margin-bottom: 10px;"></div>
+      <div class="table-wrap" style="margin-bottom: 12px;">
+        <h3>Подключённые серверы (stdio и Streamable HTTP)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Сервер</th>
+              <th>Транспорт / Адрес</th>
+              <th>Безопасность и схема</th>
+              <th>Разрешённые инструменты</th>
+              <th>Действия</th>
+            </tr>
+          </thead>
+          <tbody id="mcp-servers-tbody"><tr><td colspan="5">Загрузка MCP-серверов...</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="sort-controls" style="margin-bottom: 8px;">
+        <input id="mcp-name-input" type="text" placeholder="Имя сервера (напр. office-1c-crm)" />
+        <select id="mcp-transport-select">
+          <option value="stdio">stdio (локальный процесс на этом ПК)</option>
+          <option value="streamable_http">streamable_http (удалённый сервер по сети / VPN)</option>
+        </select>
+        <input id="mcp-allowed-input" type="text" placeholder="Белый список инструментов через запятую (напр. list_marts, query_readonly)" />
+      </div>
+      <div class="sort-controls" id="mcp-stdio-row" style="margin-bottom: 8px;">
+        <input id="mcp-cmd-input" type="text" placeholder="Команда (напр. python)" />
+        <input id="mcp-args-input" type="text" placeholder="Аргументы (по одному на строку или через пробел, напр. -X utf8 C:\...\mcp_server.py)" />
+        <input id="mcp-cwd-input" type="text" placeholder="Рабочая папка (опционально)" />
+      </div>
+      <div class="sort-controls" id="mcp-http-row" style="margin-bottom: 8px; display: none;">
+        <input id="mcp-url-input" type="text" placeholder="URL удалённого MCP (напр. http://192.168.88.230:8770/mcp)" />
+        <input id="mcp-auth-env-input" type="text" placeholder="Имя переменной токена в .env (опционально, напр. OREH_MCP_TOKEN)" />
+      </div>
+      <div class="btn-row" style="margin-bottom: 12px;">
+        <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text);">
+          <input type="checkbox" id="mcp-readonly-checkbox" checked />
+          <span>Строгий Read-Only (блокировать write/delete/exec)</span>
+        </label>
+        <button class="btn-ok" id="mcp-save-btn" type="button">Сохранить MCP-сервер</button>
+      </div>
+
+      <details class="apps-spoiler" id="mcp-audit-details">
+        <summary>
+          <span>▸ Журнал аудита MCP-вызовов (последние 30 записей · SQLite)</span>
+          <span class="muted-note" style="margin: 0;">Кто, когда и с каким статусом вызывал MCP</span>
+        </summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Время</th><th>Сервер</th><th>Инструмент</th><th>Статус</th><th>Задержка</th><th>Детали / Аргументы</th></tr></thead>
+            <tbody id="mcp-audit-tbody"><tr><td colspan="6">Вызовов MCP пока не было.</td></tr></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <div class="card" id="llm-adapter-card">
+      <div class="card-head">
+        <h2>Универсальный LLM-адаптер + Шлюз для VS Code / OpenCode / Codex</h2>
+        <div class="btn-row">
+          <button class="btn-sec" id="llm-refresh-btn" type="button">Обновить профили</button>
+          <button class="btn-primary" id="llm-test-active-btn" type="button">Проверить активную модель</button>
+        </div>
+      </div>
+      <div id="llm-status-box" style="margin-bottom: 10px;"></div>
+      <div class="table-wrap" style="margin-bottom: 12px;">
+        <h3>Профили моделей (ключи читаются ТОЛЬКО из .env / переменных среды)</h3>
+        <table>
+          <thead><tr><th>Профиль</th><th>Адаптер</th><th>Модель / Адрес</th><th>Ключ (.env)</th><th>Действия</th></tr></thead>
+          <tbody id="llm-profiles-tbody"><tr><td colspan="5">Загрузка профилей...</td></tr></tbody>
+        </table>
+      </div>
+      <div class="btn-row" id="llm-presets-row" style="margin-bottom: 10px;"></div>
+      <div class="sort-controls" style="margin-bottom: 8px;">
+        <input id="llm-name-input" type="text" placeholder="Название профиля (напр. Magnitude Qwen3.6)" />
+        <select id="llm-provider-select">
+          <option value="ollama">ollama (нативный)</option>
+          <option value="openai_compat">openai_compat (Magnitude / LM Studio / OpenAI / DeepSeek / GitHub)</option>
+          <option value="anthropic">anthropic (Claude API)</option>
+          <option value="gemini">gemini (Google Gemini API)</option>
+        </select>
+        <input id="llm-url-input" type="text" placeholder="Base URL (напр. http://127.0.0.1:8000/v1)" />
+      </div>
+      <div class="sort-controls" style="margin-bottom: 8px;">
+        <input id="llm-model-input" type="text" placeholder="Имя модели (напр. qwen3.6-35b-a3b)" />
+        <input id="llm-env-input" type="text" placeholder="Имя переменной в .env (опционально, напр. OPENAI_API_KEY)" />
+        <button class="btn-ok" id="llm-save-btn" type="button">Сохранить профиль</button>
+      </div>
+      <div class="muted-note" id="llm-gateway-note">
+        Входящий OpenAI-совместимый SSE-шлюз для VS Code (Copilot BYOK / Cline / Continue), OpenCode и Codex CLI:
+        <strong>http://127.0.0.1:8765/v1</strong> (модели: <code>qwen-agent-auto</code>, <code>qwen-agent-pc</code>, <code>qwen-agent-knowledge</code>, <code>qwen-agent-rag</code>, <code>qwen-agent-analytics</code>).
+      </div>
+    </div>
+
+    <div class="card" id="evals-card">
+      <div class="card-head">
+        <h2>Авто-экзамен качества (Evals · Regression / Capability / pass^k / tok/s)</h2>
+        <div class="btn-row">
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text);">
+            <span>Прогонов (k):</span>
+            <select id="evals-trials-select" style="padding:4px 8px; font-size:12.5px;">
+              <option value="1" selected>1 (быстро)</option>
+              <option value="3">3 (pass@3 / pass^3)</option>
+            </select>
+          </label>
+          <button class="btn-primary" id="evals-run-offline-btn" type="button">Быстрый экзамен (офлайн, 36 кейсов)</button>
+          <button class="btn-warn" id="evals-run-live-btn" type="button">Живой экзамен текущей модели</button>
+        </div>
+      </div>
+      <div id="evals-status-box" style="margin-bottom: 10px;"></div>
+      <div class="table-wrap" style="margin-bottom: 10px;">
+        <h3>История прогонов (сравнение моделей в цифрах)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Время</th>
+              <th>Режим</th>
+              <th>Профиль / Модель</th>
+              <th>Итог</th>
+              <th>Regression</th>
+              <th>pass^k</th>
+              <th>p50 / p95</th>
+              <th>Скорость</th>
+            </tr>
+          </thead>
+          <tbody id="evals-history-tbody"><tr><td colspan="8">Запустите экзамен, чтобы увидеть метрики...</td></tr></tbody>
+        </table>
+      </div>
+      <div id="evals-failed-box" class="advice-box" style="display: none;"></div>
+    </div>
+  </section>
+
   <script>
     const messagesEl = document.getElementById("messages");
     const memoryEl = document.getElementById("memory-list");
@@ -760,10 +828,12 @@
     const btnTabChat = document.getElementById("btn-tab-chat");
     const btnTabRag = document.getElementById("btn-tab-rag");
     const btnTabPc = document.getElementById("btn-tab-pc");
+    const btnTabIntegrations = document.getElementById("btn-tab-integrations");
     const pcAlertDot = document.getElementById("pc-alert-dot");
     const tabChat = document.getElementById("tab-chat");
     const tabRag = document.getElementById("tab-rag");
     const tabPc = document.getElementById("tab-pc");
+    const tabIntegrations = document.getElementById("tab-integrations");
 
     const guardianBanner = document.getElementById("guardian-banner");
     const guardianBannerText = document.getElementById("guardian-banner-text");
@@ -857,12 +927,15 @@
       const isChat = name === "chat";
       const isRag = name === "rag";
       const isPc = name === "pc";
+      const isInt = name === "integrations";
       btnTabChat.classList.toggle("active", isChat);
       btnTabRag.classList.toggle("active", isRag);
       btnTabPc.classList.toggle("active", isPc);
+      btnTabIntegrations.classList.toggle("active", isInt);
       tabChat.classList.toggle("active", isChat);
       tabRag.classList.toggle("active", isRag);
       tabPc.classList.toggle("active", isPc);
+      tabIntegrations.classList.toggle("active", isInt);
       if (isRag && !ragLoadedOnce) {
         ragLoadedOnce = true;
         loadRagStatus(true);
@@ -873,6 +946,9 @@
           loadDiagnostics();
         }
         loadObservability();
+      }
+      if (isInt) {
+        loadMcpServers();
         loadLlmProfiles();
         loadEvalsHistory();
       }
@@ -880,12 +956,14 @@
     btnTabChat.addEventListener("click", () => switchTab("chat"));
     btnTabRag.addEventListener("click", () => switchTab("rag"));
     btnTabPc.addEventListener("click", () => switchTab("pc"));
+    btnTabIntegrations.addEventListener("click", () => switchTab("integrations"));
+    modelEl.addEventListener("click", () => switchTab("integrations"));
 
     ragOnlyToggle.addEventListener("change", () => {
       ragToggleLabel.classList.toggle("active", ragOnlyToggle.checked);
     });
 
-    const SCOPE_LABELS = { all: "Всем", pc: "ПК", knowledge: "База знаний", memory: "Память", general: "Общий" };
+    const SCOPE_LABELS = { all: "Всем", pc: "ПК", knowledge: "База знаний", memory: "Память", analytics: "Аналитик", general: "Общий" };
 
     function addMsg(role, text, trace = "", sources = [], meta = null) {
       const box = document.createElement("div");
@@ -2895,13 +2973,259 @@
     evalsRunOfflineBtn.addEventListener("click", () => runEvals("offline"));
     evalsRunLiveBtn.addEventListener("click", () => runEvals("live"));
 
+    /* ----- MCP-серверы и журнал аудита (v3.0) ----- */
+
+    const mcpStatusBox = document.getElementById("mcp-status-box");
+    const mcpServersTbody = document.getElementById("mcp-servers-tbody");
+    const mcpAuditTbody = document.getElementById("mcp-audit-tbody");
+    const mcpRefreshBtn = document.getElementById("mcp-refresh-btn");
+    const mcpNameInput = document.getElementById("mcp-name-input");
+    const mcpTransportSelect = document.getElementById("mcp-transport-select");
+    const mcpAllowedInput = document.getElementById("mcp-allowed-input");
+    const mcpStdioRow = document.getElementById("mcp-stdio-row");
+    const mcpHttpRow = document.getElementById("mcp-http-row");
+    const mcpCmdInput = document.getElementById("mcp-cmd-input");
+    const mcpArgsInput = document.getElementById("mcp-args-input");
+    const mcpCwdInput = document.getElementById("mcp-cwd-input");
+    const mcpUrlInput = document.getElementById("mcp-url-input");
+    const mcpAuthEnvInput = document.getElementById("mcp-auth-env-input");
+    const mcpReadonlyCheckbox = document.getElementById("mcp-readonly-checkbox");
+    const mcpSaveBtn = document.getElementById("mcp-save-btn");
+
+    function updateMcpTransportFields() {
+      const isHttp = mcpTransportSelect.value === "streamable_http";
+      mcpStdioRow.style.display = isHttp ? "none" : "flex";
+      mcpHttpRow.style.display = isHttp ? "flex" : "none";
+    }
+    mcpTransportSelect.addEventListener("change", updateMcpTransportFields);
+
+    function renderMcpServers(payload) {
+      if (!payload) return;
+      const servers = Array.isArray(payload.servers) ? payload.servers : [];
+      mcpServersTbody.innerHTML = "";
+      if (servers.length === 0) {
+        mcpServersTbody.innerHTML = '<tr><td colspan="5">MCP-серверы не добавлены.</td></tr>';
+      } else {
+        servers.forEach((s) => {
+          const tr = document.createElement("tr");
+
+          const tdName = document.createElement("td");
+          tdName.textContent = s.name;
+          const stPill = document.createElement("span");
+          const st = String(s.last_status || "unverified");
+          stPill.className = st === "online" ? "pill pill-ok" : (st === "pin_mismatch" || st === "error" || st === "offline" ? "pill pill-ghost" : "pill pill-prot");
+          stPill.style.marginLeft = "6px";
+          stPill.textContent = st === "online" ? "онлайн" : (st === "pin_mismatch" ? "СХЕМА ИЗМЕНИЛАСЬ!" : (st === "offline" ? "офлайн" : st));
+          tdName.appendChild(stPill);
+          if (!s.enabled) {
+            const offPill = document.createElement("span");
+            offPill.className = "pill pill-prot";
+            offPill.style.marginLeft = "4px";
+            offPill.textContent = "выкл";
+            tdName.appendChild(offPill);
+          }
+
+          const tdTr = document.createElement("td");
+          const trMain = document.createElement("div");
+          trMain.textContent = s.transport === "streamable_http" ? "Streamable HTTP" : "stdio (локальный)";
+          const trSub = document.createElement("div");
+          trSub.className = "sub-cell";
+          trSub.textContent = s.transport === "streamable_http"
+            ? (s.url || "") + (s.auth_env_var ? ` · token: ${s.auth_env_var} (${s.auth_configured ? "OK" : "нет в .env"})` : "")
+            : `${s.command || ""} ${(s.args || []).join(" ")}`.trim();
+          tdTr.append(trMain, trSub);
+
+          const tdSec = document.createElement("td");
+          const roPill = document.createElement("span");
+          roPill.className = s.readonly_only ? "pill pill-ok" : "pill pill-anomaly";
+          roPill.textContent = s.readonly_only ? "Read-Only" : "RW";
+          tdSec.appendChild(roPill);
+          const pinSub = document.createElement("div");
+          pinSub.className = "sub-cell";
+          pinSub.textContent = s.pinned_schema_sha256
+            ? `SHA-256: ${String(s.pinned_schema_sha256).slice(0, 12)}…`
+            : "Схема ещё не закреплена";
+          tdSec.appendChild(pinSub);
+          if (s.last_error) {
+            const errSub = document.createElement("div");
+            errSub.className = "sub-cell";
+            errSub.style.color = "#ffb3be";
+            errSub.textContent = String(s.last_error).slice(0, 120);
+            tdSec.appendChild(errSub);
+          }
+
+          const tdTools = document.createElement("td");
+          tdTools.className = "sub-cell";
+          const allowed = Array.isArray(s.allowed_tools) ? s.allowed_tools : [];
+          const cached = Array.isArray(s.cached_tools) ? s.cached_tools : [];
+          tdTools.textContent = allowed.length > 0
+            ? allowed.join(", ")
+            : (cached.length > 0 ? `(всего на сервере: ${cached.length}, список пуст)` : "Нажмите «Проверить»");
+
+          const tdAct = document.createElement("td");
+          tdAct.className = "btn-row";
+          const pingBtn = document.createElement("button");
+          pingBtn.type = "button";
+          pingBtn.className = "btn-primary";
+          pingBtn.style.padding = "3px 9px";
+          pingBtn.style.fontSize = "12px";
+          pingBtn.textContent = s.pinned_schema_sha256 ? "Ping / Обновить" : "Проверить и одобрить";
+          pingBtn.addEventListener("click", () => pingMcpServer(s.id, s.name));
+          tdAct.appendChild(pingBtn);
+
+          const togBtn = document.createElement("button");
+          togBtn.type = "button";
+          togBtn.className = "btn-sec";
+          togBtn.style.padding = "3px 9px";
+          togBtn.style.fontSize = "12px";
+          togBtn.textContent = s.enabled ? "Выкл" : "Вкл";
+          togBtn.addEventListener("click", () => toggleMcpServer(s.id, !s.enabled));
+          tdAct.appendChild(togBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn-sec";
+          delBtn.style.padding = "3px 9px";
+          delBtn.style.fontSize = "12px";
+          delBtn.textContent = "×";
+          delBtn.title = "Удалить MCP-сервер";
+          delBtn.addEventListener("click", () => deleteMcpServer(s.id, s.name));
+          tdAct.appendChild(delBtn);
+
+          tr.append(tdName, tdTr, tdSec, tdTools, tdAct);
+          mcpServersTbody.appendChild(tr);
+        });
+      }
+
+      const audit = Array.isArray(payload.audit) ? payload.audit : [];
+      mcpAuditTbody.innerHTML = "";
+      if (audit.length === 0) {
+        mcpAuditTbody.innerHTML = '<tr><td colspan="6">Вызовов MCP пока не было.</td></tr>';
+      } else {
+        audit.forEach((a) => {
+          const tr = document.createElement("tr");
+          const tdTime = document.createElement("td");
+          tdTime.className = "sub-cell";
+          tdTime.textContent = String(a.created_at || "").slice(5, 19);
+          const tdSrv = document.createElement("td");
+          tdSrv.textContent = a.server_name;
+          const tdTool = document.createElement("td");
+          tdTool.textContent = a.tool_name;
+          const tdSt = document.createElement("td");
+          const p = document.createElement("span");
+          p.className = a.status === "ok" ? "pill pill-ok" : "pill pill-ghost";
+          p.textContent = a.status;
+          tdSt.appendChild(p);
+          const tdLat = document.createElement("td");
+          tdLat.className = "sub-cell";
+          tdLat.textContent = `${a.latency_ms || 0} мс`;
+          const tdDet = document.createElement("td");
+          tdDet.className = "sub-cell";
+          tdDet.textContent = a.error_text ? `${a.args_summary} · ${a.error_text}` : (a.args_summary || "—");
+          tr.append(tdTime, tdSrv, tdTool, tdSt, tdLat, tdDet);
+          mcpAuditTbody.appendChild(tr);
+        });
+      }
+    }
+
+    async function loadMcpServers() {
+      try {
+        const res = await fetch("/api/mcp/servers");
+        const data = await res.json();
+        if (res.ok) renderMcpServers(data);
+      } catch (_) {}
+    }
+
+    async function pingMcpServer(id, name) {
+      setBoxAlert(mcpStatusBox, "warn", `Проверяю MCP-сервер «${name}» и закрепляю SHA-256 схемы...`);
+      try {
+        const res = await fetch("/api/mcp/servers/ping", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, approve_pin: true }),
+        });
+        const data = await res.json();
+        renderMcpServers(data);
+        const p = data.ping || {};
+        if (data.ok) {
+          setBoxAlert(
+            mcpStatusBox,
+            "ok",
+            `MCP «${name}» онлайн (${p.latency_ms} мс): инструментов ${p.tools_count}, SHA-256 ${String(p.schema_sha256 || "").slice(0, 12)}… закреплён.`
+          );
+        } else {
+          setBoxAlert(mcpStatusBox, "err", p.error || data.error || "Сервер недоступен");
+        }
+      } catch (err) {
+        setBoxAlert(mcpStatusBox, "err", "Ошибка проверки MCP: " + err.message);
+      }
+    }
+
+    async function toggleMcpServer(id, enabled) {
+      const res = await fetch("/api/mcp/servers/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, enabled }),
+      });
+      const data = await res.json();
+      if (res.ok) renderMcpServers(data);
+    }
+
+    async function deleteMcpServer(id, name) {
+      const res = await fetch("/api/mcp/servers/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        renderMcpServers(data);
+        setBoxAlert(mcpStatusBox, "ok", data.message || `Сервер «${name}» удалён.`);
+      } else {
+        setBoxAlert(mcpStatusBox, "err", data.error || "Ошибка удаления");
+      }
+    }
+
+    mcpRefreshBtn.addEventListener("click", loadMcpServers);
+    mcpSaveBtn.addEventListener("click", async () => {
+      const tr = mcpTransportSelect.value;
+      const rawArgs = mcpArgsInput.value.trim();
+      const argsArr = rawArgs
+        ? (rawArgs.includes("\n") ? rawArgs.split("\n").map((x) => x.trim()).filter(Boolean) : rawArgs.split(/\s+/).filter(Boolean))
+        : [];
+      const res = await fetch("/api/mcp/servers/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: mcpNameInput.value.trim(),
+          transport: tr,
+          command: mcpCmdInput.value.trim(),
+          args: argsArr,
+          cwd: mcpCwdInput.value.trim(),
+          url: mcpUrlInput.value.trim(),
+          auth_env_var: mcpAuthEnvInput.value.trim(),
+          allowed_tools: mcpAllowedInput.value.trim(),
+          readonly_only: mcpReadonlyCheckbox.checked,
+          enabled: true,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        renderMcpServers(data);
+        setBoxAlert(mcpStatusBox, "ok", `MCP-сервер «${data.saved.name}» сохранён. Нажмите «Проверить и одобрить» для закрепления SHA-256.`);
+        mcpNameInput.value = "";
+      } else {
+        setBoxAlert(mcpStatusBox, "err", data.error || "Ошибка сохранения MCP-сервера");
+      }
+    });
+
     async function initApp() {
       await loadMemory();
       const sessions = await loadSessions();
       if (sessions.length > 0) {
         await openSession(sessions[0].id);
       } else {
-        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.7 (Универсальный LLM-адаптер + OpenAI SSE-шлюз + Evals + Микро-рой + Хранитель дома).");
+        addMsg("bot", "Привет! Я твой локальный Qwen Agent v3.0 (MCP-клиент + Аналитик «Крепкого Орешка» + LLM-адаптер + Evals + Микро-рой + Хранитель дома).");
       }
       await loadGuardianStatus();
       setInterval(() => {

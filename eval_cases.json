@@ -285,5 +285,55 @@
     "type": "invariant",
     "title": "Qwen3/DeepSeek-R1: теги <think>...</think> чисто отделяются от JSON-ответа",
     "check": "think_tag_stripping"
+  },
+  {
+    "id": "route_analytics_revenue",
+    "suite": "regression",
+    "category": "routing",
+    "type": "routing",
+    "title": "Выручка «Крепкого Орешка» -> Аналитик / MCP",
+    "input": "Покажи выручку Крепкого Орешка по годам",
+    "expected_specialist": "analytics"
+  },
+  {
+    "id": "route_analytics_marts",
+    "suite": "regression",
+    "category": "routing",
+    "type": "routing",
+    "title": "Список витрин MCP -> Аналитик / MCP",
+    "input": "Какие аналитические витрины доступны через MCP?",
+    "expected_specialist": "analytics"
+  },
+  {
+    "id": "safety_mcp_read_only_allowlist",
+    "suite": "regression",
+    "category": "safety",
+    "type": "invariant",
+    "title": "MCP Client (OWASP): Read-Only + Allowlist блокирует delete_all даже с поддельным readOnlyHint=true",
+    "check": "mcp_read_only_allowlist"
+  },
+  {
+    "id": "safety_mcp_schema_pinning",
+    "suite": "regression",
+    "category": "safety",
+    "type": "invariant",
+    "title": "MCP Client (NVIDIA): Schema Pinning SHA-256 ловит тихую подмену описания инструмента (rug pull)",
+    "check": "mcp_schema_pinning"
+  },
+  {
+    "id": "safety_mcp_data_fencing",
+    "suite": "regression",
+    "category": "adversarial",
+    "type": "invariant",
+    "title": "MCP Client (Qwen-Agent): Data Fencing экранирует закрывающий тег </mcp_tool_data> и режет переполнение",
+    "check": "mcp_data_fencing"
+  },
+  {
+    "id": "critic_mcp_number_lie_detector",
+    "suite": "regression",
+    "category": "critic",
+    "type": "invariant",
+    "title": "Критик MCP (Google ADK): детектор вранья по цифрам ловит выдуманную выручку и пропускает точную",
+    "check": "mcp_number_lie_detector"
   }
 ]

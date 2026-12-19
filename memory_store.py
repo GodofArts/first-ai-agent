@@ -2,6 +2,7 @@ import datetime
 import json
 import re
 import sqlite3
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -19,7 +20,7 @@ DEFAULT_SESSION_TITLE = "Новый чат"
 
 LAYERS = ("core", "lesson", "note")
 LAYER_LABELS = {"core": "Ядро", "lesson": "Урок", "note": "Заметка"}
-SCOPES = ("all", "pc", "knowledge", "memory", "general")
+SCOPES = ("all", "pc", "knowledge", "memory", "general", "analytics")
 NOTE_DECAY_DAYS = 30
 
 _PROFILE_HINTS = ("зовут", "имя", "живу", "город", "люблю", "учусь", "сава", "godofarts", "череповец")
@@ -265,6 +266,38 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_eval_runs_created ON eval_runs(created_at DESC);
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                transport TEXT NOT NULL DEFAULT 'stdio',
+                command TEXT NOT NULL DEFAULT '',
+                args_json TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                auth_env_var TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                readonly_only INTEGER NOT NULL DEFAULT 1,
+                allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+                pinned_schema_sha256 TEXT NOT NULL DEFAULT '',
+                cached_tools_json TEXT NOT NULL DEFAULT '[]',
+                last_status TEXT NOT NULL DEFAULT 'unverified',
+                last_error TEXT NOT NULL DEFAULT '',
+                last_checked_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mcp_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                args_summary TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ok',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                result_chars INTEGER NOT NULL DEFAULT 0,
+                error_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at DESC);
             """
         )
 
@@ -340,6 +373,36 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                 """,
                 ("Magnitude · Qwen3.6-35B-A3B (шаблон)", "openai_compat", "http://127.0.0.1:8000/v1", "qwen3.6-35b-a3b", "", 8192, 120, 0, now, now),
             )
+
+        # Стартовый локальный MCP-сервер «Крепкий Орешек» (v3.0): создаётся один раз
+        mcp_seeded = conn.execute("SELECT value FROM meta WHERE key = 'mcp_default_seeded'").fetchone()
+        if mcp_seeded is None:
+            mcp_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM mcp_servers").fetchone()["c"])
+            ko_server = BASE_DIR.parent.parent / "projects" / "krepkiy_oreshek" / "mcp_server.py"
+            if mcp_cnt == 0:
+                now = _now_str()
+                ko_args = json.dumps(["-X", "utf8", str(ko_server)], ensure_ascii=False)
+                ko_allowed = json.dumps(["list_marts", "query_readonly"], ensure_ascii=False)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO mcp_servers
+                        (name, transport, command, args_json, cwd, url, auth_env_var,
+                         enabled, readonly_only, allowed_tools_json, pinned_schema_sha256,
+                         cached_tools_json, last_status, last_error, last_checked_at, created_at, updated_at)
+                    VALUES (?, 'stdio', ?, ?, ?, '', '', ?, 1, ?, '', '[]', 'unverified', '', '', ?, ?)
+                    """,
+                    (
+                        "krepkiy-oreshek",
+                        sys.executable,
+                        ko_args,
+                        str(ko_server.parent),
+                        1 if ko_server.exists() else 0,
+                        ko_allowed,
+                        now,
+                        now,
+                    ),
+                )
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('mcp_default_seeded', '1')")
 
 
 # ---------------------------------------------------------------------------
@@ -1172,7 +1235,8 @@ def prune_observability(
             "DELETE FROM guardian_events WHERE resolved = 1 AND updated_at < ?",
             (cutoff,),
         ).rowcount
-    return {"deleted_runs": int(c1), "deleted_events": int(c2)}
+        c3 = conn.execute("DELETE FROM mcp_audit_log WHERE created_at < ?", (cutoff,)).rowcount
+    return {"deleted_runs": int(c1), "deleted_events": int(c2), "deleted_mcp_audit": int(c3)}
 
 
 def get_observability_summary(
@@ -1485,3 +1549,297 @@ def list_eval_runs(
             (max(1, min(int(limit), 100)),),
         ).fetchall()
     return [_row_to_eval_run(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# MCP-серверы (mcp_servers) и журнал аудита вызовов (mcp_audit_log) — v3.0
+# ---------------------------------------------------------------------------
+
+
+def _row_to_mcp_server(row: sqlite3.Row) -> dict[str, object]:
+    item = dict(row)
+    item["enabled"] = bool(item.get("enabled", 0))
+    item["readonly_only"] = bool(item.get("readonly_only", 1))
+    for json_col, out_key in (
+        ("args_json", "args"),
+        ("allowed_tools_json", "allowed_tools"),
+        ("cached_tools_json", "cached_tools"),
+    ):
+        raw = str(item.pop(json_col, "[]") or "[]")
+        try:
+            parsed = json.loads(raw)
+            item[out_key] = parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            item[out_key] = []
+    return item
+
+
+def list_mcp_servers(
+    *,
+    only_enabled: bool = False,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        if only_enabled:
+            rows = conn.execute("SELECT * FROM mcp_servers WHERE enabled = 1 ORDER BY id ASC").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM mcp_servers ORDER BY enabled DESC, id ASC").fetchall()
+    return [_row_to_mcp_server(r) for r in rows]
+
+
+def get_mcp_server(
+    *,
+    server_id: int | None = None,
+    name: str | None = None,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object] | None:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        if server_id is not None:
+            row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (int(server_id),)).fetchone()
+        elif name:
+            row = conn.execute("SELECT * FROM mcp_servers WHERE lower(name) = lower(?)", (name.strip(),)).fetchone()
+        else:
+            row = None
+    return _row_to_mcp_server(row) if row is not None else None
+
+
+def save_mcp_server(
+    *,
+    name: str,
+    transport: str,
+    command: str = "",
+    args: list[str] | None = None,
+    cwd: str = "",
+    url: str = "",
+    auth_env_var: str = "",
+    enabled: bool = True,
+    readonly_only: bool = True,
+    allowed_tools: list[str] | None = None,
+    server_id: int | None = None,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Укажите имя MCP-сервера (например krepkiy-oreshek).")
+    clean_transport = transport.strip().lower()
+    if clean_transport not in ("stdio", "streamable_http"):
+        raise ValueError("Транспорт должен быть 'stdio' или 'streamable_http'.")
+    args_list = [str(a) for a in (args or []) if str(a).strip()]
+    allowed_list = [str(t).strip() for t in (allowed_tools or []) if str(t).strip()]
+    args_json = json.dumps(args_list, ensure_ascii=False)
+    allowed_json = json.dumps(allowed_list, ensure_ascii=False)
+    now = _now_str()
+
+    with _connect(db_path) as conn:
+        if server_id is not None:
+            existing = conn.execute("SELECT id FROM mcp_servers WHERE id = ?", (int(server_id),)).fetchone()
+            if existing is None:
+                raise ValueError("MCP-сервер не найден.")
+            conn.execute(
+                """
+                UPDATE mcp_servers
+                SET name = ?, transport = ?, command = ?, args_json = ?, cwd = ?, url = ?,
+                    auth_env_var = ?, enabled = ?, readonly_only = ?, allowed_tools_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    clean_name,
+                    clean_transport,
+                    command.strip(),
+                    args_json,
+                    cwd.strip(),
+                    url.strip(),
+                    auth_env_var.strip(),
+                    1 if enabled else 0,
+                    1 if readonly_only else 0,
+                    allowed_json,
+                    now,
+                    int(server_id),
+                ),
+            )
+            row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (int(server_id),)).fetchone()
+        else:
+            existing_by_name = conn.execute(
+                "SELECT id FROM mcp_servers WHERE lower(name) = lower(?)", (clean_name,)
+            ).fetchone()
+            if existing_by_name is not None:
+                sid = int(existing_by_name["id"])
+                conn.execute(
+                    """
+                    UPDATE mcp_servers
+                    SET transport = ?, command = ?, args_json = ?, cwd = ?, url = ?,
+                        auth_env_var = ?, enabled = ?, readonly_only = ?, allowed_tools_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_transport,
+                        command.strip(),
+                        args_json,
+                        cwd.strip(),
+                        url.strip(),
+                        auth_env_var.strip(),
+                        1 if enabled else 0,
+                        1 if readonly_only else 0,
+                        allowed_json,
+                        now,
+                        sid,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO mcp_servers
+                        (name, transport, command, args_json, cwd, url, auth_env_var,
+                         enabled, readonly_only, allowed_tools_json, pinned_schema_sha256,
+                         cached_tools_json, last_status, last_error, last_checked_at, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '[]', 'unverified', '', '', ?, ?)
+                    """,
+                    (
+                        clean_name,
+                        clean_transport,
+                        command.strip(),
+                        args_json,
+                        cwd.strip(),
+                        url.strip(),
+                        auth_env_var.strip(),
+                        1 if enabled else 0,
+                        1 if readonly_only else 0,
+                        allowed_json,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _row_to_mcp_server(row)
+
+
+def update_mcp_server_state(
+    server_id: int,
+    *,
+    last_status: str,
+    last_error: str = "",
+    pinned_schema_sha256: str | None = None,
+    cached_tools: list[dict[str, object]] | None = None,
+    allowed_tools: list[str] | None = None,
+    enabled: bool | None = None,
+    readonly_only: bool | None = None,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object] | None:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (int(server_id),)).fetchone()
+        if row is None:
+            return None
+        new_pin = pinned_schema_sha256 if pinned_schema_sha256 is not None else str(row["pinned_schema_sha256"])
+        new_tools = (
+            json.dumps(cached_tools, ensure_ascii=False)
+            if cached_tools is not None
+            else str(row["cached_tools_json"])
+        )
+        new_allowed = (
+            json.dumps([str(t).strip() for t in allowed_tools if str(t).strip()], ensure_ascii=False)
+            if allowed_tools is not None
+            else str(row["allowed_tools_json"])
+        )
+        new_enabled = (1 if enabled else 0) if enabled is not None else int(row["enabled"])
+        new_ro = (1 if readonly_only else 0) if readonly_only is not None else int(row["readonly_only"])
+        conn.execute(
+            """
+            UPDATE mcp_servers
+            SET last_status = ?, last_error = ?, pinned_schema_sha256 = ?,
+                cached_tools_json = ?, allowed_tools_json = ?, enabled = ?, readonly_only = ?,
+                last_checked_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                last_status[:40],
+                last_error[:300],
+                new_pin[:128],
+                new_tools,
+                new_allowed,
+                new_enabled,
+                new_ro,
+                now,
+                now,
+                int(server_id),
+            ),
+        )
+        updated = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (int(server_id),)).fetchone()
+    return _row_to_mcp_server(updated) if updated is not None else None
+
+
+def delete_mcp_server(
+    server_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[bool, str]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT name FROM mcp_servers WHERE id = ?", (int(server_id),)).fetchone()
+        if row is None:
+            return False, "MCP-сервер не найден."
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?", (int(server_id),))
+    return True, f"MCP-сервер '{row['name']}' удалён."
+
+
+def record_mcp_audit(
+    *,
+    server_name: str,
+    tool_name: str,
+    args_summary: str,
+    status: str,
+    latency_ms: int = 0,
+    result_chars: int = 0,
+    error_text: str = "",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO mcp_audit_log
+                (server_name, tool_name, args_summary, status, latency_ms, result_chars, error_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                server_name[:80],
+                tool_name[:80],
+                args_summary[:240],
+                status[:32],
+                max(0, int(latency_ms)),
+                max(0, int(result_chars)),
+                error_text[:300],
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM mcp_audit_log WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+def list_mcp_audit(
+    *,
+    limit: int = 30,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM mcp_audit_log ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
