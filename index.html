@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Qwen Agent v2.4 — ПК-помощник и База знаний</title>
+  <title>Qwen Agent v2.5 — Микро-рой, Cortex и База знаний</title>
   <style>
     :root {
       --bg: #0c0a18;
@@ -64,7 +64,42 @@
     .sess-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
     .cat-tag {
       display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
-      margin-bottom: 3px; border: 1px solid var(--border); color: #d8c8ff; background: rgba(155,109,255,0.16);
+      margin-bottom: 3px; margin-right: 4px; border: 1px solid var(--border); color: #d8c8ff; background: rgba(155,109,255,0.16);
+    }
+    .layer-core { background: rgba(107,70,255,0.28); border-color: rgba(155,109,255,0.65); color: #efe7ff; }
+    .layer-lesson { background: rgba(245,166,35,0.2); border-color: rgba(245,166,35,0.6); color: #ffd98a; }
+    .layer-note { background: rgba(154,147,184,0.16); border-color: rgba(154,147,184,0.4); color: var(--muted); }
+    .layer-arch { background: rgba(255,107,129,0.12); border-color: rgba(255,107,129,0.4); color: #ffb3be; }
+    .mem-filters { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+    .mem-filter-btn {
+      background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 999px; padding: 3px 8px; font-size: 11px; cursor: pointer;
+    }
+    .mem-filter-btn.active { background: var(--accent-2); color: #fff; border-color: transparent; }
+    .mem-mini-btn {
+      background: transparent; color: var(--accent); border: 1px solid var(--border);
+      border-radius: 6px; font-size: 10.5px; padding: 1px 6px; cursor: pointer; margin-top: 4px;
+    }
+    .mem-mini-btn:hover { border-color: var(--accent); background: rgba(155,109,255,0.15); }
+    .msg-head-badges {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; font-size: 11px;
+    }
+    .spec-badge {
+      background: rgba(107,70,255,0.22); border: 1px solid rgba(155,109,255,0.55);
+      color: #e6dbff; padding: 1px 8px; border-radius: 999px; font-weight: 600;
+    }
+    .critic-ok {
+      background: rgba(46,204,113,0.14); border: 1px solid rgba(46,204,113,0.45);
+      color: #9cf2bf; padding: 1px 8px; border-radius: 999px; font-weight: 600;
+    }
+    .critic-fixed {
+      background: rgba(245,166,35,0.18); border: 1px solid rgba(245,166,35,0.55);
+      color: #ffd588; padding: 1px 8px; border-radius: 999px; font-weight: 600;
+    }
+    .lesson-inline-wrap { margin-top: 7px; display: flex; flex-direction: column; gap: 5px; }
+    .lesson-inline-row { display: flex; gap: 6px; align-items: center; }
+    .lesson-inline-input {
+      flex: 1; height: 30px; padding: 4px 9px !important; font-size: 12px !important; border-radius: 7px !important;
     }
     .mem-add-form { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
     .mem-add-row { display: flex; gap: 6px; }
@@ -254,11 +289,23 @@
         <button class="chip" type="button">Найди в истории, что мы обсуждали про South Park</button>
       </div>
       <div class="rag-bar">
-        <label class="rag-toggle-label" id="rag-toggle-label">
-          <input type="checkbox" id="rag-only-toggle" />
-          <span>Только по документам (RAG)</span>
-        </label>
-        <span id="rag-bar-hint">Когда включено — агент отвечает строго по твоим файлам со ссылками [файл:строки].</span>
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <label class="rag-toggle-label" id="rag-toggle-label">
+            <input type="checkbox" id="rag-only-toggle" />
+            <span>Только по документам (RAG)</span>
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text);">
+            <span>Специалист:</span>
+            <select id="specialist-select" style="padding:4px 8px; font-size:12.5px;">
+              <option value="auto" selected>Авто (Оркестратор)</option>
+              <option value="pc">Системный инженер (ПК)</option>
+              <option value="knowledge">Библиотекарь / Файлы</option>
+              <option value="memory">Секретарь / Память</option>
+              <option value="general">Общий помощник</option>
+            </select>
+          </label>
+        </div>
+        <span id="rag-bar-hint">Авто-критик проверяет ответы с инструментами перед показом.</span>
       </div>
       <form class="chat-form" id="chat-form">
         <input id="prompt" type="text" placeholder="Напишите сообщение агенту..." autocomplete="off" required />
@@ -266,20 +313,41 @@
       </form>
     </section>
     <aside>
-      <h3>Память и дом (SQLite)</h3>
+      <h3>Память Cortex (SQLite)</h3>
       <button class="btn-primary" id="laptop-profile-btn" type="button" style="width:100%; margin-bottom:10px; padding:8px 10px; font-size:13px;">Обновить паспорт ноутбука</button>
       <form class="mem-add-form" id="mem-add-form">
-        <input id="mem-add-input" type="text" placeholder="Добавить факт вручную..." />
+        <input id="mem-add-input" type="text" placeholder="Добавить факт или урок вручную..." />
+        <div class="mem-add-row">
+          <select id="mem-layer-select" style="flex:1;" title="Слой Cortex">
+            <option value="core">Ядро (вечно)</option>
+            <option value="lesson">Урок (правило)</option>
+            <option value="note" selected>Заметка (30д)</option>
+          </select>
+          <select id="mem-scope-select" style="flex:1;" title="Какому специалисту видно">
+            <option value="all" selected>Всем</option>
+            <option value="pc">ПК</option>
+            <option value="knowledge">База знаний</option>
+            <option value="memory">Память</option>
+          </select>
+        </div>
         <div class="mem-add-row">
           <select id="mem-cat-select" style="flex:1;">
             <option value="Профиль">Профиль</option>
             <option value="Ноутбук">Ноутбук</option>
             <option value="Проекты">Проекты</option>
+            <option value="Уроки">Уроки</option>
             <option value="Заметки" selected>Заметки</option>
           </select>
           <button class="btn-sec" type="submit" style="border-radius:8px;">Добавить</button>
         </div>
       </form>
+      <div class="mem-filters" id="mem-filters">
+        <button class="mem-filter-btn active" type="button" data-layer="all">Все</button>
+        <button class="mem-filter-btn" type="button" data-layer="core">Ядро</button>
+        <button class="mem-filter-btn" type="button" data-layer="lesson">Уроки</button>
+        <button class="mem-filter-btn" type="button" data-layer="note">Заметки</button>
+        <button class="mem-filter-btn" type="button" data-layer="archive">Архив</button>
+      </div>
       <div id="mem-status-note" class="muted-note" style="margin:0 0 10px;"></div>
       <ul id="memory-list"><li>Загрузка...</li></ul>
     </aside>
@@ -495,9 +563,14 @@
     const memAddForm = document.getElementById("mem-add-form");
     const memAddInput = document.getElementById("mem-add-input");
     const memCatSelect = document.getElementById("mem-cat-select");
+    const memLayerSelect = document.getElementById("mem-layer-select");
+    const memScopeSelect = document.getElementById("mem-scope-select");
     const memStatusNote = document.getElementById("mem-status-note");
+    const specialistSelect = document.getElementById("specialist-select");
 
     let currentSessionId = null;
+    let allFactsCache = [];
+    let activeMemLayerFilter = "all";
 
     const btnTabChat = document.getElementById("btn-tab-chat");
     const btnTabRag = document.getElementById("btn-tab-rag");
@@ -608,10 +681,43 @@
       ragToggleLabel.classList.toggle("active", ragOnlyToggle.checked);
     });
 
-    function addMsg(role, text, trace = "", sources = []) {
+    const SCOPE_LABELS = { all: "Всем", pc: "ПК", knowledge: "База знаний", memory: "Память", general: "Общий" };
+
+    function addMsg(role, text, trace = "", sources = [], meta = null) {
       const box = document.createElement("div");
       box.className = "msg " + role;
-      box.textContent = text;
+
+      if (role === "bot" && meta && (meta.specialist || (meta.critic && meta.critic.status && meta.critic.status !== "skipped"))) {
+        const head = document.createElement("div");
+        head.className = "msg-head-badges";
+        if (meta.specialist && meta.specialist.name) {
+          const sp = document.createElement("span");
+          sp.className = "spec-badge";
+          sp.textContent = `✦ ${meta.specialist.name}`;
+          head.appendChild(sp);
+        }
+        if (meta.critic && meta.critic.status && meta.critic.status !== "skipped") {
+          const cr = document.createElement("span");
+          const isFixed = meta.critic.status === "fixed";
+          cr.className = isFixed ? "critic-fixed" : "critic-ok";
+          cr.textContent = isFixed
+            ? `Критик исправил${meta.critic.issue ? ": " + meta.critic.issue : ""}`
+            : (meta.critic.status === "code_only" ? "Hooks: OK" : "Критик: OK");
+          head.appendChild(cr);
+        }
+        if (typeof meta.memory_slice_count === "number") {
+          const mc = document.createElement("span");
+          mc.style.color = "var(--muted)";
+          mc.textContent = `Cortex: ${meta.memory_slice_count} факт.`;
+          head.appendChild(mc);
+        }
+        box.appendChild(head);
+      }
+
+      const bodyDiv = document.createElement("div");
+      bodyDiv.textContent = text;
+      box.appendChild(bodyDiv);
+
       if (Array.isArray(sources) && sources.length > 0) {
         const sBox = document.createElement("div");
         sBox.className = "sources-box";
@@ -629,14 +735,88 @@
         box.appendChild(sBox);
       }
       if (trace) {
-        const meta = document.createElement("div");
-        meta.className = "trace";
-        meta.textContent = trace;
-        box.appendChild(meta);
+        const metaDiv = document.createElement("div");
+        metaDiv.className = "trace";
+        metaDiv.textContent = trace;
+        box.appendChild(metaDiv);
       }
+
+      // Кнопка «+ Записать урок» под ответом бота (только для реальных ответов, не «Думаю...»)
+      if (role === "bot" && text !== "Думаю...") {
+        const lessonWrap = document.createElement("div");
+        lessonWrap.className = "lesson-inline-wrap";
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "mem-mini-btn";
+        toggleBtn.style.alignSelf = "flex-start";
+        toggleBtn.textContent = "+ Записать урок";
+        const specScope = (meta && meta.specialist && meta.specialist.id) ? meta.specialist.id : "all";
+
+        toggleBtn.addEventListener("click", () => {
+          if (lessonWrap.querySelector(".lesson-inline-row")) return;
+          const row = document.createElement("div");
+          row.className = "lesson-inline-row";
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "lesson-inline-input";
+          inp.placeholder = "Что агент должен делать иначе в будущем?";
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "button";
+          saveBtn.className = "btn-sec";
+          saveBtn.style.padding = "4px 10px";
+          saveBtn.style.fontSize = "12px";
+          saveBtn.textContent = "Сохранить";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "mem-del";
+          cancelBtn.textContent = "×";
+          cancelBtn.addEventListener("click", () => row.remove());
+
+          saveBtn.addEventListener("click", async () => {
+            const val = inp.value.trim();
+            if (!val) return;
+            saveBtn.disabled = true;
+            try {
+              const res = await fetch("/api/memory/lesson", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ content: val, scope: specScope }),
+              });
+              const data = await res.json();
+              if (res.ok && data.facts) {
+                renderMemory(data.facts);
+                memStatusNote.textContent = data.message || "Урок записан в Cortex.";
+                row.remove();
+                toggleBtn.textContent = "✓ Урок записан";
+              }
+            } finally {
+              saveBtn.disabled = false;
+            }
+          });
+          row.append(inp, saveBtn, cancelBtn);
+          lessonWrap.appendChild(row);
+          inp.focus();
+        });
+        lessonWrap.appendChild(toggleBtn);
+        box.appendChild(lessonWrap);
+      }
+
       messagesEl.appendChild(box);
       messagesEl.scrollTop = messagesEl.scrollHeight;
       return box;
+    }
+
+    async function promoteMemoryFact(factId, action) {
+      const res = await fetch("/api/memory/promote", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: factId, action }),
+      });
+      const data = await res.json();
+      if (res.ok && data.facts) {
+        renderMemory(data.facts);
+        memStatusNote.textContent = data.message || "Обновлено.";
+      }
     }
 
     async function deleteMemoryById(factId) {
@@ -650,25 +830,72 @@
     }
 
     function renderMemory(facts) {
+      if (Array.isArray(facts)) allFactsCache = facts;
       memoryEl.innerHTML = "";
-      if (!facts || facts.length === 0) {
+      const filtered = allFactsCache.filter((fact) => {
+        if (typeof fact !== "object") return activeMemLayerFilter === "all";
+        const isActive = fact.is_active !== false;
+        if (activeMemLayerFilter === "archive") return !isActive;
+        if (activeMemLayerFilter === "all") return isActive;
+        return isActive && (fact.layer || "note") === activeMemLayerFilter;
+      });
+
+      if (filtered.length === 0) {
         const li = document.createElement("li");
-        li.textContent = "Память пока пуста. Нажмите «Обновить паспорт ноутбука» или напишите «Запомни ...»";
+        li.textContent = activeMemLayerFilter === "archive"
+          ? "В архиве затухших заметок пока пусто."
+          : "В этом слое памяти пока пусто. Нажмите «Обновить паспорт ноутбука» или добавьте факт/урок.";
         memoryEl.appendChild(li);
         return;
       }
-      facts.forEach((fact, idx) => {
+
+      filtered.forEach((fact, idx) => {
         const li = document.createElement("li");
         const wrap = document.createElement("div");
-        const cat = typeof fact === "object" && fact.category ? fact.category : "Заметки";
-        const content = typeof fact === "object" ? fact.content : String(fact);
-        const tag = document.createElement("span");
-        tag.className = "cat-tag";
-        tag.textContent = cat;
+        const isObj = typeof fact === "object";
+        const cat = isObj && fact.category ? fact.category : "Заметки";
+        const layer = isObj && fact.layer ? fact.layer : "note";
+        const layerLbl = isObj && fact.layer_label ? fact.layer_label : "Заметка";
+        const scope = isObj && fact.scope ? fact.scope : "all";
+        const isActive = isObj ? (fact.is_active !== false) : true;
+        const content = isObj ? fact.content : String(fact);
+
+        const lTag = document.createElement("span");
+        lTag.className = "cat-tag " + (!isActive ? "layer-arch" : (layer === "core" ? "layer-core" : (layer === "lesson" ? "layer-lesson" : "layer-note")));
+        lTag.textContent = !isActive ? `Архив (${fact.days_old || 0}д)` : layerLbl;
+        wrap.appendChild(lTag);
+
+        const cTag = document.createElement("span");
+        cTag.className = "cat-tag";
+        cTag.textContent = `${cat}${scope !== "all" ? " · " + (SCOPE_LABELS[scope] || scope) : ""}`;
+        wrap.appendChild(cTag);
+
         const txt = document.createElement("div");
         txt.textContent = `${idx + 1}. ${content}`;
-        wrap.appendChild(tag);
         wrap.appendChild(txt);
+
+        if (isObj && fact.id && (layer !== "core" || !isActive)) {
+          const actionsRow = document.createElement("div");
+          actionsRow.style.display = "flex";
+          actionsRow.style.gap = "5px";
+          if (layer !== "core") {
+            const pBtn = document.createElement("button");
+            pBtn.type = "button";
+            pBtn.className = "mem-mini-btn";
+            pBtn.textContent = "В Ядро";
+            pBtn.addEventListener("click", () => promoteMemoryFact(fact.id, "core"));
+            actionsRow.appendChild(pBtn);
+          }
+          if (!isActive) {
+            const rBtn = document.createElement("button");
+            rBtn.type = "button";
+            rBtn.className = "mem-mini-btn";
+            rBtn.textContent = "Освежить";
+            rBtn.addEventListener("click", () => promoteMemoryFact(fact.id, "refresh"));
+            actionsRow.appendChild(rBtn);
+          }
+          wrap.appendChild(actionsRow);
+        }
 
         const delBtn = document.createElement("button");
         delBtn.className = "mem-del";
@@ -676,13 +903,22 @@
         delBtn.title = "Удалить факт из памяти";
         delBtn.textContent = "×";
         delBtn.addEventListener("click", () => {
-          if (typeof fact === "object" && fact.id) deleteMemoryById(fact.id);
+          if (isObj && fact.id) deleteMemoryById(fact.id);
         });
         li.appendChild(wrap);
         li.appendChild(delBtn);
         memoryEl.appendChild(li);
       });
     }
+
+    document.querySelectorAll(".mem-filter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mem-filter-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeMemLayerFilter = btn.dataset.layer || "all";
+        renderMemory(allFactsCache);
+      });
+    });
 
     async function loadMemory() {
       const res = await fetch("/api/memory");
@@ -807,6 +1043,8 @@
             message: text,
             session_id: currentSessionId,
             rag_only: ragOnlyToggle.checked,
+            specialist: specialistSelect.value || "auto",
+            enable_critic: true,
           }),
         });
         const data = await res.json();
@@ -816,7 +1054,11 @@
         } else {
           if (data.session_id) currentSessionId = data.session_id;
           let trace = data.trace || `[${data.source}] ${data.thought} -> ${data.action} -> ${data.observation}`;
-          addMsg("bot", data.reply, trace, data.sources || []);
+          addMsg("bot", data.reply, trace, data.sources || [], {
+            specialist: data.specialist || null,
+            critic: data.critic || null,
+            memory_slice_count: data.memory_slice_count,
+          });
           if (data.facts) renderMemory(data.facts);
           if (data.sessions) renderSessions(data.sessions);
         }
@@ -855,16 +1097,18 @@
       const content = memAddInput.value.trim();
       if (!content) return;
       const category = memCatSelect.value;
+      const layer = memLayerSelect.value;
+      const scope = memScopeSelect.value;
       const res = await fetch("/api/memory/add", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content, category }),
+        body: JSON.stringify({ content, category, layer, scope }),
       });
       const data = await res.json();
       if (res.ok && data.facts) {
         memAddInput.value = "";
         renderMemory(data.facts);
-        memStatusNote.textContent = data.created ? `Добавлено в «${category}».` : "Такой факт уже есть в памяти.";
+        memStatusNote.textContent = data.created ? `Добавлено в «${layer === "core" ? "Ядро" : (layer === "lesson" ? "Уроки" : "Заметки")}».` : "Такой факт уже есть в памяти.";
       }
     });
 
@@ -1838,7 +2082,7 @@
       if (sessions.length > 0) {
         await openSession(sessions[0].id);
       } else {
-        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.4. Включи галочку «Только по документам (RAG)» или открой вкладку «База знаний» для поиска по своим файлам.");
+        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.5 (Микро-рой специалистов + Память Cortex + Авто-критик + База знаний).");
       }
     }
     initApp();

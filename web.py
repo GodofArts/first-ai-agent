@@ -13,6 +13,7 @@ import memory_store
 import organizer
 import pc_diag
 import rag_store
+import swarm_router
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -66,6 +67,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                     "memory": agent.load_memory(),
                     "facts": agent.load_facts(),
                     "categories": list(memory_store.CATEGORIES),
+                    "layers": memory_store.LAYER_LABELS,
+                    "scopes": list(memory_store.SCOPES),
+                    "specialists": swarm_router.list_specialists_meta(),
                 }
             )
             return
@@ -162,17 +166,66 @@ class AgentHandler(BaseHTTPRequestHandler):
                 return
             content = str(data.get("content", "")).strip()
             category = str(data.get("category", "")).strip() or None
+            layer = str(data.get("layer", "")).strip() or None
+            scope = str(data.get("scope", "")).strip() or None
             if not content:
                 self.send_json({"error": "Введите текст факта для сохранения"}, status=400)
                 return
             with CHAT_LOCK:
                 db_path, legacy = agent._db_paths()
                 fact, created, _ = memory_store.add_fact(
-                    content, category=category, db_path=db_path, legacy_json=legacy
+                    content, category=category, layer=layer, scope=scope, db_path=db_path, legacy_json=legacy
                 )
                 facts = agent.load_facts()
                 memory = [str(f["content"]) for f in facts]
             self.send_json({"ok": True, "fact": fact, "created": created, "facts": facts, "memory": memory})
+            return
+
+        if self.path == "/api/memory/lesson":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            content = str(data.get("content", "")).strip()
+            scope = str(data.get("scope", "")).strip() or None
+            if not content:
+                self.send_json({"error": "Введите текст урока для записи в Cortex"}, status=400)
+                return
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                fact, created, _ = memory_store.add_lesson(
+                    content, scope=scope, db_path=db_path, legacy_json=legacy
+                )
+                facts = agent.load_facts()
+                memory = [str(f["content"]) for f in facts]
+            msg = "Урок записан в Cortex." if created else "Такой урок уже есть в Cortex."
+            self.send_json({"ok": True, "message": msg, "fact": fact, "created": created, "facts": facts, "memory": memory})
+            return
+
+        if self.path == "/api/memory/promote":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            raw_id = str(data.get("id", "")).strip()
+            action = str(data.get("action", "core")).strip().lower()
+            if not raw_id.isdigit():
+                self.send_json({"error": "Укажите числовой id факта"}, status=400)
+                return
+            with CHAT_LOCK:
+                db_path, legacy = agent._db_paths()
+                if action == "refresh":
+                    ok, updated = memory_store.refresh_fact(int(raw_id), db_path=db_path, legacy_json=legacy)
+                    msg = "Заметка обновлена и возвращена в активные."
+                else:
+                    ok, updated = memory_store.promote_fact_to_core(int(raw_id), db_path=db_path, legacy_json=legacy)
+                    msg = "Факт закреплён в вечном слое «Ядро»."
+                facts = agent.load_facts()
+                memory = [str(f["content"]) for f in facts]
+            if not ok:
+                self.send_json({"error": "Факт не найден"}, status=404)
+                return
+            self.send_json({"ok": True, "message": msg, "fact": updated, "facts": facts, "memory": memory})
             return
 
         if self.path == "/api/memory/laptop-profile":
@@ -413,6 +466,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         raw_sid = str(data.get("session_id", "")).strip()
         rag_only = bool(data.get("rag_only", False))
+        specialist = str(data.get("specialist", "auto")).strip().lower() or "auto"
+        enable_critic = bool(data.get("enable_critic", True))
         with CHAT_LOCK:
             db_path, legacy = agent._db_paths()
             session_id: int | None = None
@@ -427,20 +482,28 @@ class AgentHandler(BaseHTTPRequestHandler):
             llm_history = memory_store.get_recent_llm_history(
                 session_id, limit=agent.MAX_HISTORY, db_path=db_path, legacy_json=legacy
             )
-            if rag_only:
-                result = agent.run_agent(message, history=llm_history, rag_only=True)
-            else:
-                result = agent.run_agent(message, history=llm_history)
+            result = agent.run_agent(
+                message,
+                history=llm_history,
+                rag_only=rag_only,
+                specialist=specialist,
+                enable_critic=enable_critic,
+            )
+            spec_info = result.get("specialist") if isinstance(result.get("specialist"), dict) else {}
+            crit_info = result.get("critic") if isinstance(result.get("critic"), dict) else {}
+            spec_tag = f" · {spec_info.get('name')}" if spec_info.get("name") else ""
+            crit_st = str(crit_info.get("status", ""))
+            crit_tag = f" · Критик: {crit_st}" if crit_st and crit_st != "skipped" else ""
             steps = result.get("steps")
             if isinstance(steps, list) and len(steps) > 1:
                 step_lines = [
                     f"Шаг {s['step']}: {s['action']}({json.dumps(s['arg'], ensure_ascii=False)}) -> {s['observation']}"
                     for s in steps
                 ]
-                trace_text = f"[{result['source']}] {result['thought']}\n" + "\n".join(step_lines)
+                trace_text = f"[{result['source']}{spec_tag}{crit_tag}] {result['thought']}\n" + "\n".join(step_lines)
             else:
                 trace_text = (
-                    f"[{result['source']}] {result['thought']} -> "
+                    f"[{result['source']}{spec_tag}{crit_tag}] {result['thought']} -> "
                     f"{result['action']} -> {result['observation']}"
                 )
             turn_info = memory_store.append_turn(
@@ -469,7 +532,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), AgentHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"Веб-интерфейс Qwen Agent v2.4 запущен: {url}")
+    print(f"Веб-интерфейс Qwen Agent v2.5 запущен: {url}")
     print("Для остановки нажмите Ctrl+C в этом окне.")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

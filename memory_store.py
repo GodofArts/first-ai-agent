@@ -13,17 +13,30 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_FILE = BASE_DIR / "agent_memory.db"
 LEGACY_JSON_FILE = BASE_DIR / "memory.json"
 
-CATEGORIES = ("Профиль", "Ноутбук", "Проекты", "Заметки")
+CATEGORIES = ("Профиль", "Ноутбук", "Проекты", "Уроки", "Заметки")
 DEFAULT_CATEGORY = "Заметки"
 DEFAULT_SESSION_TITLE = "Новый чат"
 
+LAYERS = ("core", "lesson", "note")
+LAYER_LABELS = {"core": "Ядро", "lesson": "Урок", "note": "Заметка"}
+SCOPES = ("all", "pc", "knowledge", "memory", "general")
+NOTE_DECAY_DAYS = 30
+
 _PROFILE_HINTS = ("зовут", "имя", "живу", "город", "люблю", "учусь", "сава", "godofarts", "череповец")
-_LAPTOP_HINTS = ("ноутбук", "rtx", "gpu", "vram", "ram", "озу", "диск", "windows", "процессор", "cpu", "папка", "c:\\")
-_PROJECT_HINTS = ("проект", "орешек", "github", "git", "репозитор", "crm", "агент", "python", "sql", "би ", "дашборд")
+_LAPTOP_HINTS = ("ноутбук", "rtx", "gpu", "vram", "ram", "озу", "диск", "windows", "процессор", "cpu", "папка", "c:\\", "призрак", "реестр")
+_PROJECT_HINTS = ("проект", "орешек", "github", "git", "репозитор", "crm", "агент", "python", "sql", "би ", "дашборд", "rag", "база знаний")
+_LESSON_HINTS = ("урок:", "никогда не", "всегда ", "не выдумывай", "правило:", "исправление:")
 
 
 def _now_str() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_dt(raw: str) -> datetime.datetime | None:
+    try:
+        return datetime.datetime.strptime(raw.strip()[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
 
 
 def normalize_category(category: str | None) -> str:
@@ -36,8 +49,34 @@ def normalize_category(category: str | None) -> str:
     return DEFAULT_CATEGORY
 
 
+def normalize_layer(layer: str | None) -> str:
+    if not layer:
+        return "note"
+    cleaned = layer.strip().lower()
+    mapping = {
+        "core": "core",
+        "ядро": "core",
+        "lesson": "lesson",
+        "урок": "lesson",
+        "уроки": "lesson",
+        "note": "note",
+        "заметка": "note",
+        "заметки": "note",
+    }
+    return mapping.get(cleaned, "note")
+
+
+def normalize_scope(scope: str | None) -> str:
+    if not scope:
+        return "all"
+    cleaned = scope.strip().lower()
+    return cleaned if cleaned in SCOPES else "all"
+
+
 def infer_category(text: str) -> str:
     low = text.lower()
+    if any(h in low for h in _LESSON_HINTS):
+        return "Уроки"
     if any(h in low for h in _LAPTOP_HINTS):
         return "Ноутбук"
     if any(h in low for h in _PROJECT_HINTS):
@@ -45,6 +84,51 @@ def infer_category(text: str) -> str:
     if any(h in low for h in _PROFILE_HINTS):
         return "Профиль"
     return DEFAULT_CATEGORY
+
+
+def infer_layer(category: str, text: str) -> str:
+    if category == "Уроки" or any(h in text.lower() for h in _LESSON_HINTS):
+        return "lesson"
+    if category in ("Профиль", "Ноутбук", "Проекты"):
+        return "core"
+    return "note"
+
+
+def infer_scope(category: str, text: str) -> str:
+    if category == "Ноутбук":
+        return "pc"
+    if category == "Проекты":
+        return "knowledge"
+    low = text.lower()
+    if any(h in low for h in ("gpu", "vram", "rtx", "процесс", "реестр", "призрак", "автозагрузк", "диагностик")):
+        return "pc"
+    if any(h in low for h in ("rag", "баз знаний", "документ", "сортировк", "файл", "индекс")):
+        return "knowledge"
+    if any(h in low for h in ("памят", "истори", "чат", "сесси")):
+        return "memory"
+    return "all"
+
+
+def _enrich_fact(row: sqlite3.Row | dict[str, object], *, decay_days: int = NOTE_DECAY_DAYS) -> dict[str, object]:
+    item = dict(row)
+    layer = normalize_layer(str(item.get("layer", "note")))
+    scope = normalize_scope(str(item.get("scope", "all")))
+    archived = int(item.get("archived", 0) or 0)
+    updated_dt = _parse_dt(str(item.get("updated_at", ""))) or _parse_dt(str(item.get("created_at", "")))
+    if updated_dt is not None:
+        days_old = max(0, (datetime.datetime.now() - updated_dt).days)
+    else:
+        days_old = 0
+    is_decayed = (layer == "note") and (days_old >= decay_days)
+    is_active = (archived == 0) and (not is_decayed)
+    item["layer"] = layer
+    item["layer_label"] = LAYER_LABELS.get(layer, "Заметка")
+    item["scope"] = scope
+    item["archived"] = bool(archived)
+    item["days_old"] = days_old
+    item["is_decayed"] = is_decayed
+    item["is_active"] = is_active
+    return item
 
 
 def resolve_db_and_legacy(memory_file: Path | None = None) -> tuple[Path, Path | None]:
@@ -89,6 +173,9 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                 category TEXT NOT NULL DEFAULT 'Заметки',
                 content TEXT NOT NULL UNIQUE,
                 source TEXT NOT NULL DEFAULT 'user',
+                layer TEXT NOT NULL DEFAULT 'note',
+                scope TEXT NOT NULL DEFAULT 'all',
+                archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -117,6 +204,15 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
             """
         )
 
+        # Плавная миграция таблицы facts на слои Cortex (v2.5)
+        fact_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
+        if "layer" not in fact_cols:
+            conn.execute("ALTER TABLE facts ADD COLUMN layer TEXT NOT NULL DEFAULT 'note'")
+        if "scope" not in fact_cols:
+            conn.execute("ALTER TABLE facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'")
+        if "archived" not in fact_cols:
+            conn.execute("ALTER TABLE facts ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+
         # Однократная автоматическая миграция старого memory.json
         row = conn.execute("SELECT value FROM meta WHERE key = 'legacy_json_migrated'").fetchone()
         if row is None and legacy_json is not None and legacy_json.exists():
@@ -129,17 +225,37 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                         if not text:
                             continue
                         cat = infer_category(text)
+                        layer = infer_layer(cat, text)
+                        scope = infer_scope(cat, text)
                         conn.execute(
                             """
-                            INSERT OR IGNORE INTO facts (category, content, source, created_at, updated_at)
-                            VALUES (?, ?, 'migrated', ?, ?)
+                            INSERT OR IGNORE INTO facts (category, content, source, layer, scope, archived, created_at, updated_at)
+                            VALUES (?, ?, 'migrated', ?, ?, 0, ?, ?)
                             """,
-                            (cat, text, now, now),
+                            (cat, text, layer, scope, now, now),
                         )
             except (OSError, json.JSONDecodeError):
                 pass
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_json_migrated', '1')"
+            )
+
+        # Однократная расстановка слоёв Cortex для фактов, созданных до v2.5
+        cortex_row = conn.execute("SELECT value FROM meta WHERE key = 'cortex_migrated'").fetchone()
+        if cortex_row is None:
+            old_facts = conn.execute("SELECT id, category, content, source FROM facts").fetchall()
+            for f in old_facts:
+                cat = str(f["category"])
+                txt = str(f["content"])
+                src = str(f["source"])
+                layer = "core" if src == "laptop_profile" else infer_layer(cat, txt)
+                scope = "pc" if src == "laptop_profile" else infer_scope(cat, txt)
+                conn.execute(
+                    "UPDATE facts SET layer = ?, scope = ? WHERE id = ?",
+                    (layer, scope, int(f["id"])),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('cortex_migrated', '1')"
             )
 
 
@@ -148,13 +264,40 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
 # ---------------------------------------------------------------------------
 
 
-def list_facts(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_JSON_FILE) -> list[dict[str, object]]:
+_FACT_SELECT = "SELECT id, category, content, source, layer, scope, archived, created_at, updated_at FROM facts"
+
+
+def list_facts(
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+    *,
+    include_archived: bool = True,
+    decay_days: int = NOTE_DECAY_DAYS,
+) -> list[dict[str, object]]:
     init_db(db_path, legacy_json)
     with _connect(db_path) as conn:
-        rows = conn.execute(
-            "SELECT id, category, content, source, created_at, updated_at FROM facts ORDER BY id ASC"
-        ).fetchall()
-    return [dict(r) for r in rows]
+        rows = conn.execute(f"{_FACT_SELECT} ORDER BY id ASC").fetchall()
+    enriched = [_enrich_fact(r, decay_days=decay_days) for r in rows]
+    if include_archived:
+        return enriched
+    return [f for f in enriched if f["is_active"]]
+
+
+def get_facts_for_specialist(
+    specialist: str = "all",
+    *,
+    decay_days: int = NOTE_DECAY_DAYS,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    """Возвращает активный срез памяти Cortex для конкретного специалиста (core -> lesson -> свежие note)."""
+    spec = normalize_scope(specialist)
+    active = list_facts(db_path=db_path, legacy_json=legacy_json, include_archived=False, decay_days=decay_days)
+    if spec != "all":
+        active = [f for f in active if f["scope"] in ("all", spec)]
+    order = {"core": 0, "lesson": 1, "note": 2}
+    active.sort(key=lambda f: (order.get(str(f["layer"]), 2), int(f["id"])))
+    return active
 
 
 def list_fact_texts(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_JSON_FILE) -> list[str]:
@@ -165,6 +308,8 @@ def add_fact(
     content: str,
     *,
     category: str | None = None,
+    layer: str | None = None,
+    scope: str | None = None,
     source: str = "user",
     db_path: Path = DEFAULT_DB_FILE,
     legacy_json: Path | None = LEGACY_JSON_FILE,
@@ -175,31 +320,93 @@ def add_fact(
 
     init_db(db_path, legacy_json)
     cat = normalize_category(category) if category else infer_category(clean)
+    resolved_layer = normalize_layer(layer) if layer else infer_layer(cat, clean)
+    if resolved_layer == "lesson" and not category:
+        cat = "Уроки"
+    resolved_scope = normalize_scope(scope) if scope else infer_scope(cat, clean)
     now = _now_str()
 
     with _connect(db_path) as conn:
-        existing = conn.execute(
-            "SELECT id, category, content, source, created_at, updated_at FROM facts WHERE content = ?",
-            (clean,),
-        ).fetchone()
+        existing = conn.execute(f"{_FACT_SELECT} WHERE content = ?", (clean,)).fetchone()
         if existing is not None:
             total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
-            return dict(existing), False, total
+            return _enrich_fact(existing), False, total
 
         cur = conn.execute(
             """
-            INSERT INTO facts (category, content, source, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO facts (category, content, source, layer, scope, archived, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (cat, clean, source, now, now),
+            (cat, clean, source, resolved_layer, resolved_scope, now, now),
         )
         new_id = int(cur.lastrowid)
-        row = conn.execute(
-            "SELECT id, category, content, source, created_at, updated_at FROM facts WHERE id = ?",
-            (new_id,),
-        ).fetchone()
+        row = conn.execute(f"{_FACT_SELECT} WHERE id = ?", (new_id,)).fetchone()
         total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
-    return dict(row), True, total
+    return _enrich_fact(row), True, total
+
+
+def add_lesson(
+    content: str,
+    *,
+    scope: str | None = None,
+    source: str = "user_lesson",
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[dict[str, object] | None, bool, int]:
+    clean = content.strip()
+    clean = re.sub(r"^(урок|правило|исправление)\s*[:\-–]\s*", "", clean, flags=re.IGNORECASE).strip()
+    if not clean:
+        return None, False, len(list_facts(db_path, legacy_json))
+    resolved_scope = normalize_scope(scope) if scope else infer_scope("Уроки", clean)
+    return add_fact(
+        clean,
+        category="Уроки",
+        layer="lesson",
+        scope=resolved_scope,
+        source=source,
+        db_path=db_path,
+        legacy_json=legacy_json,
+    )
+
+
+def promote_fact_to_core(
+    fact_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[bool, dict[str, object] | None]:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        row = conn.execute(f"{_FACT_SELECT} WHERE id = ?", (fact_id,)).fetchone()
+        if row is None:
+            return False, None
+        conn.execute(
+            "UPDATE facts SET layer = 'core', archived = 0, updated_at = ? WHERE id = ?",
+            (now, fact_id),
+        )
+        updated = conn.execute(f"{_FACT_SELECT} WHERE id = ?", (fact_id,)).fetchone()
+    return True, _enrich_fact(updated)
+
+
+def refresh_fact(
+    fact_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[bool, dict[str, object] | None]:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        row = conn.execute(f"{_FACT_SELECT} WHERE id = ?", (fact_id,)).fetchone()
+        if row is None:
+            return False, None
+        conn.execute(
+            "UPDATE facts SET archived = 0, updated_at = ? WHERE id = ?",
+            (now, fact_id),
+        )
+        updated = conn.execute(f"{_FACT_SELECT} WHERE id = ?", (fact_id,)).fetchone()
+    return True, _enrich_fact(updated)
 
 
 def replace_all_facts(
@@ -216,14 +423,18 @@ def replace_all_facts(
             clean = str(item).strip()
             if not clean:
                 continue
+            cat = infer_category(clean)
+            layer = infer_layer(cat, clean)
+            scope = infer_scope(cat, clean)
             conn.execute(
                 """
-                INSERT OR IGNORE INTO facts (category, content, source, created_at, updated_at)
-                VALUES (?, ?, 'user', ?, ?)
+                INSERT OR IGNORE INTO facts (category, content, source, layer, scope, archived, created_at, updated_at)
+                VALUES (?, ?, 'user', ?, ?, 0, ?, ?)
                 """,
-                (infer_category(clean), clean, now, now),
+                (cat, clean, layer, scope, now, now),
             )
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_json_migrated', '1')")
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('cortex_migrated', '1')")
 
 
 def delete_fact_by_id(
@@ -234,16 +445,13 @@ def delete_fact_by_id(
 ) -> tuple[bool, dict[str, object] | None, int]:
     init_db(db_path, legacy_json)
     with _connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT id, category, content, source, created_at, updated_at FROM facts WHERE id = ?",
-            (fact_id,),
-        ).fetchone()
+        row = conn.execute(f"{_FACT_SELECT} WHERE id = ?", (fact_id,)).fetchone()
         if row is None:
             total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
             return False, None, total
         conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
         total = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
-    return True, dict(row), total
+    return True, _enrich_fact(row), total
 
 
 def delete_fact_by_target(
@@ -321,8 +529,8 @@ def refresh_laptop_profile(
         for line in profile_lines:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO facts (category, content, source, created_at, updated_at)
-                VALUES ('Ноутбук', ?, 'laptop_profile', ?, ?)
+                INSERT OR REPLACE INTO facts (category, content, source, layer, scope, archived, created_at, updated_at)
+                VALUES ('Ноутбук', ?, 'laptop_profile', 'core', 'pc', 0, ?, ?)
                 """,
                 (line, now, now),
             )
