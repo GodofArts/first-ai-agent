@@ -581,6 +581,12 @@ def tool_read_file(target: str) -> str:
     if not clean:
         return "Укажите путь или имя текстового файла для чтения."
 
+    # Защита от existence oracle: блокируем секретные имена/расширения/папки ДО обращения к диску.
+    pre_path = Path(clean)
+    pre_reason = is_sensitive_path(pre_path)
+    if pre_reason:
+        return f"Отказ безопасности ({pre_path.name or clean}): {pre_reason}"
+
     path = resolve_text_file(clean)
     if path is None:
         return f"Файл '{clean}' не найден."

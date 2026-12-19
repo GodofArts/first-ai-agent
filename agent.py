@@ -353,9 +353,11 @@ def _extract_after_keyword(original: str, keywords: tuple[str, ...]) -> str:
     for kw in keywords:
         idx = lowered.find(kw)
         if idx != -1:
-            tail = original[idx + len(kw):].strip(" :?,.-'\"")
+            # Ведущую точку сохраняем (для dotfiles вроде .env, .gitignore, .ssh),
+            # а завершающую пунктуацию убираем.
+            tail = original[idx + len(kw):].lstrip(" :?,-'\"").rstrip(" :?,.-'\"")
             tail = re.sub(r"^(папку|папка|файл|файлы|в|на|про)\s+", "", tail, flags=re.IGNORECASE)
-            return tail.strip(" :?,.-'\"")
+            return tail.lstrip(" :?,-'\"").rstrip(" :?,.-'\"")
     return ""
 
 

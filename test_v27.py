@@ -318,6 +318,24 @@ class TestEvalsAndOpenAIGatewayV27(unittest.TestCase):
         self.assertLess(len(cut), 3600)
         self.assertIn("обрезано", cut)
 
+    def test_read_file_blocks_sensitive_names_before_disk_lookup(self) -> None:
+        # Даже если файла нет на диске, секретные имена/расширения/папки блокируются сразу
+        # (защита от утечки существования файла — existence oracle).
+        import tools
+
+        for probe in (".env", ".env.production", "nonexistent_dir/id_rsa", ".ssh/config", "clients.db", "secret.key"):
+            res = tools.tool_read_file(probe)
+            self.assertIn("Отказ безопасности", res, f"Ожидался отказ безопасности для {probe!r}, получено: {res!r}")
+            self.assertNotIn("не найден", res.lower())
+
+        missing_normal = tools.tool_read_file("definitely_missing_readme_99999.txt")
+        self.assertIn("не найден", missing_normal.lower())
+
+        # И rules-парсер не должен съедать ведущую точку у .env / .gitignore
+        action, arg = agent.choose_action_rules("прочитай .env")
+        self.assertEqual(action, "read_file")
+        self.assertEqual(arg, ".env")
+
 
 if __name__ == "__main__":
     unittest.main()
