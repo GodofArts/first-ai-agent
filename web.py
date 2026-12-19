@@ -1,6 +1,7 @@
 import json
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import agent
 import apps_audit
+import guardian
 import memory_store
 import organizer
 import pc_diag
@@ -20,6 +22,7 @@ PORT = 8765
 HTML_FILE = Path(__file__).with_name("index.html")
 CHAT_HISTORY: list[dict[str, str]] = []
 CHAT_LOCK = threading.Lock()
+GUARDIAN = guardian.GuardianService(db_paths_provider=agent._db_paths)
 
 
 class AgentHandler(BaseHTTPRequestHandler):
@@ -100,7 +103,16 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/apps":
             audit = apps_audit.collect_apps_audit()
-            self.send_json({"audit": audit})
+            GUARDIAN.refresh_ghosts_from_audit(audit)
+            self.send_json({"audit": audit, "guardian": GUARDIAN.get_status()})
+            return
+        if path == "/api/guardian/status":
+            self.send_json({"guardian": GUARDIAN.get_status()})
+            return
+        if path == "/api/observability":
+            db_path, legacy = agent._db_paths()
+            obs = memory_store.get_observability_summary(db_path=db_path, legacy_json=legacy)
+            self.send_json({"observability": obs, "guardian": GUARDIAN.get_status()})
             return
         if path == "/api/rag/status":
             probe = qs.get("probe", ["0"])[0] == "1"
@@ -346,8 +358,53 @@ class AgentHandler(BaseHTTPRequestHandler):
                 return
             with CHAT_LOCK:
                 res = apps_audit.execute_ghost_cleanup([str(x) for x in ids])
+            if isinstance(res.get("audit"), dict):
+                GUARDIAN.refresh_ghosts_from_audit(res.get("audit"))  # type: ignore[arg-type]
             code = 200 if res.get("ok") else 400
-            self.send_json({"result": res, "audit": res.get("audit")}, status=code)
+            self.send_json(
+                {"result": res, "audit": res.get("audit"), "guardian": GUARDIAN.get_status()},
+                status=code,
+            )
+            return
+
+        if self.path == "/api/guardian/check":
+            data = self.read_json_body()
+            if data is None:
+                data = {}
+            include_temp = bool(data.get("include_temp", True))
+            include_ghosts = bool(data.get("include_ghosts", True))
+            notify = bool(data.get("notify", True))
+            status = GUARDIAN.run_check_now(
+                include_health=True,
+                include_temp=include_temp,
+                include_ghosts=include_ghosts,
+                notify=notify,
+            )
+            db_path, legacy = agent._db_paths()
+            obs = memory_store.get_observability_summary(db_path=db_path, legacy_json=legacy)
+            self.send_json({"ok": True, "guardian": status, "observability": obs})
+            return
+
+        if self.path == "/api/guardian/ack":
+            data = self.read_json_body()
+            if data is None:
+                data = {}
+            raw_id = str(data.get("id", "")).strip()
+            event_id = int(raw_id) if raw_id.isdigit() else None
+            db_path, legacy = agent._db_paths()
+            count = memory_store.acknowledge_guardian_events(event_id, db_path=db_path, legacy_json=legacy)
+            self.send_json({"ok": True, "acknowledged": count, "guardian": GUARDIAN.get_status()})
+            return
+
+        if self.path == "/api/guardian/settings":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            enabled = bool(data["enabled"]) if "enabled" in data else None
+            toast_enabled = bool(data["toast_enabled"]) if "toast_enabled" in data else None
+            settings = GUARDIAN.update_settings(enabled=enabled, toast_enabled=toast_enabled)
+            self.send_json({"ok": True, "settings": settings, "guardian": GUARDIAN.get_status()})
             return
 
         if self.path == "/api/apps/backups/open":
@@ -482,6 +539,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             llm_history = memory_store.get_recent_llm_history(
                 session_id, limit=agent.MAX_HISTORY, db_path=db_path, legacy_json=legacy
             )
+            t0 = time.perf_counter()
             result = agent.run_agent(
                 message,
                 history=llm_history,
@@ -489,12 +547,32 @@ class AgentHandler(BaseHTTPRequestHandler):
                 specialist=specialist,
                 enable_critic=enable_critic,
             )
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
             spec_info = result.get("specialist") if isinstance(result.get("specialist"), dict) else {}
             crit_info = result.get("critic") if isinstance(result.get("critic"), dict) else {}
             spec_tag = f" · {spec_info.get('name')}" if spec_info.get("name") else ""
             crit_st = str(crit_info.get("status", ""))
             crit_tag = f" · Критик: {crit_st}" if crit_st and crit_st != "skipped" else ""
             steps = result.get("steps")
+            steps_count = len(steps) if isinstance(steps, list) else 0
+            err_note = ""
+            if str(result.get("source", "")) == "rules":
+                err_note = "Ollama недоступна или сработал fallback rules"
+            elif crit_st == "code_only":
+                err_note = "Критик: только кодовая проверка (Ollama не ответила)"
+            memory_store.record_agent_run(
+                session_id=session_id,
+                source=str(result.get("source", "ollama")),
+                specialist_id=str(spec_info.get("id", "general")),
+                specialist_name=str(spec_info.get("name", "")),
+                critic_status=crit_st or "skipped",
+                steps_count=steps_count,
+                latency_ms=latency_ms,
+                rag_only=rag_only,
+                error_text=err_note,
+                db_path=db_path,
+                legacy_json=legacy,
+            )
             if isinstance(steps, list) and len(steps) > 1:
                 step_lines = [
                     f"Шаг {s['step']}: {s['action']}({json.dumps(s['arg'], ensure_ascii=False)}) -> {s['observation']}"
@@ -519,6 +597,7 @@ class AgentHandler(BaseHTTPRequestHandler):
 
         result["session_id"] = session_id
         result["session_title"] = turn_info["title"]
+        result["latency_ms"] = latency_ms
         result["trace"] = trace_text
         result["sessions"] = sessions
         result["facts"] = facts
@@ -532,7 +611,9 @@ class AgentHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), AgentHandler)
     url = f"http://{HOST}:{PORT}"
-    print(f"Веб-интерфейс Qwen Agent v2.5 запущен: {url}")
+    GUARDIAN.start()
+    print(f"Веб-интерфейс Qwen Agent v2.6 запущен: {url}")
+    print("Хранитель дома запущен в фоне (GPU/LLM в фоне не используются).")
     print("Для остановки нажмите Ctrl+C в этом окне.")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
@@ -541,6 +622,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nСервер остановлен.")
     finally:
+        GUARDIAN.stop()
         server.server_close()
 
 
