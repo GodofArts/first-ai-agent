@@ -20,7 +20,11 @@ class TestWebInterface(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.mem_patcher = patch.object(agent, "MEMORY_FILE", Path(self.tmp_dir.name) / "memory.json")
+        self.ollama_patcher = patch.object(agent, "OLLAMA_URL", "http://127.0.0.1:1/api/chat")
+        self.rag_ollama_patcher = patch.object(rag_store, "OLLAMA_BASE_URL", "http://127.0.0.1:1")
         self.mem_patcher.start()
+        self.ollama_patcher.start()
+        self.rag_ollama_patcher.start()
         web.CHAT_HISTORY.clear()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), web.AgentHandler)
         self.port = self.server.server_address[1]
@@ -31,6 +35,8 @@ class TestWebInterface(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+        self.rag_ollama_patcher.stop()
+        self.ollama_patcher.stop()
         self.mem_patcher.stop()
         self.tmp_dir.cleanup()
 

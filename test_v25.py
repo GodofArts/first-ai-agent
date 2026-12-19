@@ -163,6 +163,17 @@ class TestMicroSwarmAndCortexV25(unittest.TestCase):
                 self.assertEqual(res["critic"]["status"], "fixed")
                 self.assertEqual(res["reply"], "12 * 4 = 48.")
 
+    def test_rules_fallback_returns_role_specific_answers(self) -> None:
+        a_pc = agent.choose_action_rules("Что ты умеешь?", specialist_id="pc")[1]
+        a_kn = agent.choose_action_rules("Что ты умеешь?", specialist_id="knowledge")[1]
+        a_mem = agent.choose_action_rules("Что ты умеешь?", specialist_id="memory")[1]
+        a_gen = agent.choose_action_rules("Чем ты отличаешься от Оркестратора?", specialist_id="general")[1]
+        self.assertIn("Системный инженер", a_pc)
+        self.assertIn("Библиотекарь", a_kn)
+        self.assertIn("Секретарь", a_mem)
+        self.assertIn("Оркестратор", a_gen)
+        self.assertEqual(len({a_pc, a_kn, a_mem, a_gen}), 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

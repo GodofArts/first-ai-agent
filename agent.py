@@ -303,7 +303,7 @@ def _extract_after_keyword(original: str, keywords: tuple[str, ...]) -> str:
     return ""
 
 
-def choose_action_rules(user_text: str) -> tuple[str, str]:
+def choose_action_rules(user_text: str, specialist_id: str | None = None) -> tuple[str, str]:
     text = user_text.lower().strip()
     if text.startswith(("урок:", "урок ", "правило:")) or any(
         word in text for word in ("запиши урок", "запомни урок")
@@ -430,6 +430,34 @@ def choose_action_rules(user_text: str) -> tuple[str, str]:
     math_part = "".join(ch for ch in text if ch in "0123456789+-*/.() ")
     if any(op in math_part for op in "+-*/") and any(c.isdigit() for c in math_part):
         return "calc", math_part
+    if specialist_id == "pc":
+        return (
+            "answer",
+            "Я Системный инженер Windows 11. Мои инструменты: краткая сводка ПК (sysinfo), "
+            "глубокая диагностика (perf: GPU RTX / VRAM, Ollama, топ процессов, автозагрузка, схема питания, %TEMP%) "
+            "и аудит установленных приложений / игр-призраков (apps_audit).",
+        )
+    if specialist_id == "knowledge":
+        return (
+            "answer",
+            "Я Библиотекарь / Файлы. Мои инструменты: поиск по твоей локальной базе знаний RAG (search_docs), "
+            "поиск и просмотр файлов и папок (find, files, read_file, open_folder) и безопасная сортировка "
+            "(sort_plan -> подтверждение -> sort_apply -> sort_undo).",
+        )
+    if specialist_id == "memory":
+        return (
+            "answer",
+            "Я Секретарь памяти Cortex. Веду 3 слоя памяти (Ядро, Уроки из поправок, Заметки с затуханием 30 дней). "
+            "Мои инструменты: запомнить факт (remember), записать урок (learn_lesson), удалить (forget), "
+            "показать память (recall) и искать по прошлым чатам (search_history).",
+        )
+    if specialist_id == "general":
+        return (
+            "answer",
+            "Я Общий помощник: веду обычную беседу, точно считаю математику (calc) и подсказываю время/дату (time). "
+            "От Оркестратора отличаюсь тем, что Оркестратор — это Диспетчер: он только определяет тему запроса и "
+            "передаёт его нужному специалисту (Системному инженеру, Библиотекарю, Секретарю или мне).",
+        )
     return (
         "answer",
         "Я умею: проверять производительность ПК (GPU/VRAM, процессы, автозагрузка), безопасно сортировать файлы "
@@ -478,7 +506,7 @@ def choose_action_llm(
         messages,
         format_schema=schema,
         temperature=0.0,
-        num_predict=160,
+        num_predict=450,
     )
     decision = json.loads(content)
     action = str(decision.get("action", "answer")).strip()
@@ -616,7 +644,7 @@ def choose_action(
     except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
         if steps:
             return "done", "", "rules"
-        action, arg = choose_action_rules(user_text)
+        action, arg = choose_action_rules(user_text, specialist_id=specialist_id)
         return action, arg, "rules"
 
 
