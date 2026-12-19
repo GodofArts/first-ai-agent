@@ -1,8 +1,19 @@
-# First AI Agent v2.6 (Micro-Swarm + Cortex + Local RAG + Guardian & Observability)
+# First AI Agent v2.7 (Universal LLM Adapter + OpenAI SSE Gateway + Evals + Micro-Swarm + Cortex + RAG + Guardian)
 
-Локальный ИИ-помощник и координатор ПК для Windows на чистом Python (стандартная библиотека, **0 сторонних зависимостей**), работающий через локальную модель **Ollama (`qwen3.5:4b`)** с архитектурой **Локального микро-роя (Оркестратор + 4 узких специалиста)**, **многослойной памятью Cortex (`Ядро` / `Уроки` / `Заметки`)**, **автоматическим Критиком (Hooks + LLM-сверка фактов)**, локальной базой знаний RAG, **фоновым «Хранителем дома» (мониторинг GPU/RAM/диска/%TEMP%/призраков без нагрузки на GPU + Windows-уведомления)**, **Наблюдаемостью в SQLite** и чистым интерфейсом из 3 вкладок.
+Локальный ИИ-помощник и координатор ПК для Windows на чистом Python (стандартная библиотека, **0 сторонних зависимостей**), универсально работающий в **обе стороны**: подключается к **любой локальной, серверной или облачной модели** (`Ollama`, `Magnitude`, `LM Studio`, `llama.cpp`, `vLLM`, `OpenAI/Codex`, `GitHub Models`, `DeepSeek`, `Anthropic Claude`, `Google Gemini` + плагинный `register_adapter`) и одновременно выступает как **OpenAI-совместимый SSE-шлюз (`http://127.0.0.1:8765/v1`)** для **VS Code (Copilot BYOK / Cline / Continue), OpenCode и Codex CLI**. Оснащён авто-экзаменом качества **`evals.py`**, микро-роем специалистов, памятью Cortex, базой знаний RAG и фоновым «Хранителем дома».
 
-## Возможности v2.6
+## Возможности v2.7
+- **Универсальный плагинный LLM-адаптер (`llm_adapter.py`):**
+  - 4 встроенных протокола (`ollama`, `openai_compat`, `anthropic`, `gemini`) + реестр `register_adapter(...)` для любых будущих движков.
+  - Безопасность ключей: профили моделей хранятся в SQLite (`llm_profiles`), а секретные API-ключи читаются **строго из `os.environ` / локального `.env`** (сырые ключи в поле env отклоняются, в БД и API-ответы не попадают).
+  - Авто-откат `Structured Output` (`json_schema → json_object → text JSON`), очистка `<think>...</think>` и чтение `reasoning_content` (для Qwen3/3.5/3.6, DeepSeek-R1), расчёт скорости `tok/s`.
+- **Входящий OpenAI-совместимый SSE-шлюз (`web.py` → `http://127.0.0.1:8765/v1`):**
+  - `GET /v1/models` и `POST /v1/chat/completions` (обычный JSON и честный SSE-стриминг `stream: true` + `include_usage` + `data: [DONE]`) — позволяет подключать **VS Code (Copilot BYOK / Cline / Continue), OpenCode, Codex CLI и Open WebUI** напрямую к твоему микро-рою, памяти Cortex и локальному RAG.
+- **Evaluation-Driven Development (`evals.py` + `eval_cases.json`):**
+  - 30 декларативных кейсов по стандартам **Anthropic, OpenAI, Google ADK, NVIDIA NeMo и Alibaba EvalScope**: `regression` vs `capability`, многоходовые (`multi-turn`), проверка траектории (`forbidden_tools`), `adversarial` провокации.
+  - Два режима: быстрый `offline` (~30 мс, Quality Gate `regression >= 95%`) и живой `live` с `--trials k` (`pass@k`, `pass^k`, `p50/p95 ms`, `tok/s`) + история сравнения моделей в SQLite (`eval_runs`) и UI.
+- **Улучшения контекста и надёжности:**
+  - Учёт контекста диалога для коротких продолжений («Сделай это», «Подробнее»), защита `calc` (Actionable Error вместо сухого `SyntaxError`) и ограничение объёма вывода инструментов (защита от Context Rot).
 - **«Хранитель дома» (`guardian.py`, без нагрузки на GPU/LLM):**
   - Лёгкий фоновый поток внутри `web.py`: проверяет температуру GPU/RAM/диск `C:` раз в 5 мин, `%TEMP%` раз в 60 мин, игры-призраки раз в 6 ч — и **автоматически замедляется в 2–3 раза при работе от батареи** (через Windows API `GetSystemPowerStatus`).
   - **Антиспам и автоснятие:** дедупликация по ключу проблемы (`dedup_key`), cooldown 60 мин и автоматическое закрытие тревоги (`resolved=1`), когда проблема устранена.
@@ -67,9 +78,16 @@ python -X utf8 agent.py
 python -X utf8 web.py
 ```
 
-## Тестирование
+## Тестирование и авто-экзамен (Evals)
 ```powershell
+# Модульные и HTTP-тесты
 python -X utf8 -m unittest discover -v
+
+# Быстрый офлайн-экзамен (30 кейсов, Quality Gate >= 95%)
+python -X utf8 evals.py
+
+# Живой экзамен текущей модели (с оценкой pass@3 / pass^3 и tok/s)
+python -X utf8 evals.py --live --trials 3
 ```
 
 ## Структура проекта
@@ -80,8 +98,10 @@ python -X utf8 -m unittest discover -v
 - `pc_diag.py` — read-only диагностика производительности ПК (GPU/VRAM, Ollama `/api/ps`, процессы, автозагрузка, история замеров).
 - `organizer.py` — безопасная группировка/сортировка файлов (`dry-run` → `apply` → `undo`).
 - `apps_audit.py` — аудит установленных приложений Windows (реестр `Uninstall`), детекция призраков/аномалий и ручная очистка с `.reg`-бэкапами и UAC.
+- `llm_adapter.py` — универсальный плагинный LLM-адаптер (`ollama`, `openai_compat`, `anthropic`, `gemini`, `register_adapter`, чтение ключей строго из `.env`, очистка `<think>`).
+- `evals.py`, `eval_cases.json` — авто-экзамен качества (30 кейсов `regression`/`capability`, `offline` и `live` с `pass@k`/`pass^k`/`tok/s`/`p50-p95`, Quality Gate).
 - `guardian.py` — фоновый «Хранитель дома» (лёгкий мониторинг ПК с учётом батареи, дедупликация/cooldown, тихий режим игр-призраков, системные Windows-уведомления).
-- `agent.py` — ядро многошагового ReAct, клиент Ollama с JSON Schema, генератор советов и консольный интерфейс.
-- `web.py`, `index.html` — локальный HTTP-сервер и веб-интерфейс с 3 вкладками («Чат», «База знаний», «ПК и порядок»).
-- `test_agent.py`, `test_web.py`, `test_v21.py`, `test_v22.py`, `test_v23.py`, `test_v24.py`, `test_v25.py`, `test_v26.py` — модульные и HTTP-тесты.
+- `agent.py` — ядро многошагового ReAct, клиент через `llm_adapter`, Context Cap, генератор советов и консольный интерфейс.
+- `web.py`, `index.html` — локальный HTTP-сервер с OpenAI SSE-шлюзом (`/v1/models`, `/v1/chat/completions`) и веб-интерфейс с 3 вкладками («Чат», «База знаний», «ПК и порядок»).
+- `test_agent.py`, `test_web.py`, `test_v21.py`, `test_v22.py`, `test_v23.py`, `test_v24.py`, `test_v25.py`, `test_v26.py`, `test_v27.py` — модульные и HTTP-тесты.
 - `.gitignore` — исключает `__pycache__/`, `.venv/`, `.env`, `*.db`, `*.db-wal`, `*.db-shm`, `memory.json`, `sort_plan.json`, `sort_undo.json`, `pc_history.json`, `reg_backups/`, `apps_cleanup_history.json`.

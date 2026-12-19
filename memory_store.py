@@ -230,6 +230,41 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_agent_runs_created ON agent_runs(created_at DESC);
+            CREATE TABLE IF NOT EXISTS llm_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL DEFAULT 'ollama',
+                base_url TEXT NOT NULL,
+                model TEXT NOT NULL,
+                api_key_env TEXT NOT NULL DEFAULT '',
+                num_ctx INTEGER NOT NULL DEFAULT 4096,
+                timeout_sec INTEGER NOT NULL DEFAULT 90,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS eval_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL DEFAULT 'offline',
+                profile_name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                trials INTEGER NOT NULL DEFAULT 1,
+                total_cases INTEGER NOT NULL DEFAULT 0,
+                passed_cases INTEGER NOT NULL DEFAULT 0,
+                score_pct REAL NOT NULL DEFAULT 0.0,
+                regression_pct REAL NOT NULL DEFAULT 0.0,
+                capability_pct REAL NOT NULL DEFAULT 0.0,
+                pass_at_k_pct REAL NOT NULL DEFAULT 0.0,
+                pass_pow_k_pct REAL NOT NULL DEFAULT 0.0,
+                p50_ms INTEGER NOT NULL DEFAULT 0,
+                p95_ms INTEGER NOT NULL DEFAULT 0,
+                avg_tok_s REAL NOT NULL DEFAULT 0.0,
+                by_category_json TEXT NOT NULL DEFAULT '{}',
+                failed_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_eval_runs_created ON eval_runs(created_at DESC);
             """
         )
 
@@ -285,6 +320,25 @@ def init_db(db_path: Path = DEFAULT_DB_FILE, legacy_json: Path | None = LEGACY_J
                 )
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('cortex_migrated', '1')"
+            )
+
+        # Стартовые профили LLM-адаптера (v2.7): создаются один раз, если таблица пуста
+        prof_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM llm_profiles").fetchone()["c"])
+        if prof_cnt == 0:
+            now = _now_str()
+            conn.execute(
+                """
+                INSERT INTO llm_profiles (name, provider, base_url, model, api_key_env, num_ctx, timeout_sec, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("Ollama · qwen3.5:4b (локальный)", "ollama", "http://127.0.0.1:11434", "qwen3.5:4b", "", 4096, 90, 1, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO llm_profiles (name, provider, base_url, model, api_key_env, num_ctx, timeout_sec, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("Magnitude · Qwen3.6-35B-A3B (шаблон)", "openai_compat", "http://127.0.0.1:8000/v1", "qwen3.6-35b-a3b", "", 8192, 120, 0, now, now),
             )
 
 
@@ -1192,3 +1246,242 @@ def get_observability_summary(
         "recent_runs": runs,
         "recent_events": events,
     }
+
+
+# ---------------------------------------------------------------------------
+# Профили LLM-адаптера (llm_profiles) и история Evals (eval_runs) — v2.7
+# ---------------------------------------------------------------------------
+
+
+def _row_to_profile_dict(row: sqlite3.Row) -> dict[str, object]:
+    item = dict(row)
+    item["is_active"] = bool(item.get("is_active", 0))
+    return item
+
+
+def list_llm_profiles(
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        rows = conn.execute("SELECT * FROM llm_profiles ORDER BY is_active DESC, id ASC").fetchall()
+    return [_row_to_profile_dict(r) for r in rows]
+
+
+def get_active_llm_profile(
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM llm_profiles WHERE is_active = 1 ORDER BY id ASC LIMIT 1").fetchone()
+        if row is None:
+            row = conn.execute("SELECT * FROM llm_profiles ORDER BY id ASC LIMIT 1").fetchone()
+    if row is None:
+        return {
+            "id": None,
+            "name": "Ollama · qwen3.5:4b (локальный)",
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434",
+            "model": "qwen3.5:4b",
+            "api_key_env": "",
+            "num_ctx": 4096,
+            "timeout_sec": 90,
+            "is_active": True,
+        }
+    return _row_to_profile_dict(row)
+
+
+def get_llm_profile_by_id_or_name(
+    target: int | str,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object] | None:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        if isinstance(target, int) or (isinstance(target, str) and target.strip().isdigit()):
+            row = conn.execute("SELECT * FROM llm_profiles WHERE id = ?", (int(target),)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM llm_profiles WHERE lower(name) = lower(?)", (str(target).strip(),)).fetchone()
+    return _row_to_profile_dict(row) if row is not None else None
+
+
+def save_llm_profile(
+    *,
+    name: str,
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key_env: str = "",
+    num_ctx: int = 4096,
+    timeout_sec: int = 90,
+    activate: bool = False,
+    profile_id: int | None = None,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("Укажите название профиля модели.")
+    clean_model = model.strip()
+    if not clean_model:
+        raise ValueError("Укажите имя модели (например qwen3.5:4b или gpt-4o-mini).")
+    now = _now_str()
+    ctx = max(1024, min(int(num_ctx or 4096), 262144))
+    tout = max(5, min(int(timeout_sec or 90), 600))
+
+    with _connect(db_path) as conn:
+        if activate:
+            conn.execute("UPDATE llm_profiles SET is_active = 0")
+        if profile_id is not None:
+            existing = conn.execute("SELECT id, is_active FROM llm_profiles WHERE id = ?", (int(profile_id),)).fetchone()
+            if existing is None:
+                raise ValueError("Профиль не найден.")
+            active_val = 1 if activate else int(existing["is_active"])
+            conn.execute(
+                """
+                UPDATE llm_profiles
+                SET name = ?, provider = ?, base_url = ?, model = ?, api_key_env = ?,
+                    num_ctx = ?, timeout_sec = ?, is_active = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (clean_name, provider.strip().lower(), base_url.strip(), clean_model, api_key_env.strip(), ctx, tout, active_val, now, int(profile_id)),
+            )
+            row = conn.execute("SELECT * FROM llm_profiles WHERE id = ?", (int(profile_id),)).fetchone()
+        else:
+            existing_by_name = conn.execute("SELECT id, is_active FROM llm_profiles WHERE lower(name) = lower(?)", (clean_name,)).fetchone()
+            if existing_by_name is not None:
+                pid = int(existing_by_name["id"])
+                active_val = 1 if activate else int(existing_by_name["is_active"])
+                conn.execute(
+                    """
+                    UPDATE llm_profiles
+                    SET provider = ?, base_url = ?, model = ?, api_key_env = ?,
+                        num_ctx = ?, timeout_sec = ?, is_active = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (provider.strip().lower(), base_url.strip(), clean_model, api_key_env.strip(), ctx, tout, active_val, now, pid),
+                )
+                row = conn.execute("SELECT * FROM llm_profiles WHERE id = ?", (pid,)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO llm_profiles (name, provider, base_url, model, api_key_env, num_ctx, timeout_sec, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_name, provider.strip().lower(), base_url.strip(), clean_model, api_key_env.strip(), ctx, tout, 1 if activate else 0, now, now),
+                )
+                row = conn.execute("SELECT * FROM llm_profiles WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _row_to_profile_dict(row)
+
+
+def set_active_llm_profile(
+    profile_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object] | None:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT id FROM llm_profiles WHERE id = ?", (int(profile_id),)).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE llm_profiles SET is_active = 0")
+        conn.execute("UPDATE llm_profiles SET is_active = 1, updated_at = ? WHERE id = ?", (now, int(profile_id)))
+        updated = conn.execute("SELECT * FROM llm_profiles WHERE id = ?", (int(profile_id),)).fetchone()
+    return _row_to_profile_dict(updated)
+
+
+def delete_llm_profile(
+    profile_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> tuple[bool, str]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM llm_profiles WHERE id = ?", (int(profile_id),)).fetchone()
+        if row is None:
+            return False, "Профиль не найден."
+        if int(row["is_active"]) == 1:
+            return False, "Нельзя удалить активный профиль — сначала переключитесь на другой."
+        conn.execute("DELETE FROM llm_profiles WHERE id = ?", (int(profile_id),))
+    return True, f"Профиль '{row['name']}' удалён."
+
+
+def record_eval_run(
+    summary: dict[str, object],
+    *,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> dict[str, object]:
+    init_db(db_path, legacy_json)
+    now = _now_str()
+    by_cat_json = json.dumps(summary.get("by_category") or {}, ensure_ascii=False)
+    failed_json = json.dumps(summary.get("failed_cases") or [], ensure_ascii=False)
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO eval_runs
+                (mode, profile_name, provider, model, trials, total_cases, passed_cases,
+                 score_pct, regression_pct, capability_pct, pass_at_k_pct, pass_pow_k_pct,
+                 p50_ms, p95_ms, avg_tok_s, by_category_json, failed_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(summary.get("mode", "offline")),
+                str(summary.get("profile_name", "")),
+                str(summary.get("provider", "")),
+                str(summary.get("model", "")),
+                int(summary.get("trials", 1) or 1),
+                int(summary.get("total_cases", 0) or 0),
+                int(summary.get("passed_cases", 0) or 0),
+                float(summary.get("score_pct", 0.0) or 0.0),
+                float(summary.get("regression_pct", 0.0) or 0.0),
+                float(summary.get("capability_pct", 0.0) or 0.0),
+                float(summary.get("pass_at_k_pct", 0.0) or 0.0),
+                float(summary.get("pass_pow_k_pct", 0.0) or 0.0),
+                int(summary.get("p50_ms", 0) or 0),
+                int(summary.get("p95_ms", 0) or 0),
+                float(summary.get("avg_tok_s", 0.0) or 0.0),
+                by_cat_json,
+                failed_json,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM eval_runs WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _row_to_eval_run(row)
+
+
+def _row_to_eval_run(row: sqlite3.Row) -> dict[str, object]:
+    item = dict(row)
+    try:
+        item["by_category"] = json.loads(str(item.pop("by_category_json", "{}")))
+    except json.JSONDecodeError:
+        item["by_category"] = {}
+    try:
+        item["failed_cases"] = json.loads(str(item.pop("failed_json", "[]")))
+    except json.JSONDecodeError:
+        item["failed_cases"] = []
+    return item
+
+
+def list_eval_runs(
+    *,
+    limit: int = 20,
+    db_path: Path = DEFAULT_DB_FILE,
+    legacy_json: Path | None = LEGACY_JSON_FILE,
+) -> list[dict[str, object]]:
+    init_db(db_path, legacy_json)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM eval_runs ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+    return [_row_to_eval_run(r) for r in rows]
