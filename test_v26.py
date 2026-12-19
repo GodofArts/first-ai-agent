@@ -309,6 +309,7 @@ class TestWebV26Endpoints(unittest.TestCase):
         self.assertIn("ПК и порядок", html)
         self.assertIn("Хранитель дома", html)
         self.assertIn("all-apps-details", html)
+        self.assertIn("trace-details", html)
         self.assertNotIn('id="tab-apps"', html)
 
         # 2. Ручная проверка Хранителя

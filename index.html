@@ -136,7 +136,25 @@
     .msg { max-width: 78%; padding: 12px 15px; border-radius: 14px; line-height: 1.5; white-space: pre-wrap; }
     .user { align-self: flex-end; background: linear-gradient(135deg, var(--accent-2), var(--accent)); color: #fff; }
     .bot { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
-    .trace { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+    .trace-details {
+      margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border);
+      font-size: 12px; color: var(--muted);
+    }
+    .trace-details > summary {
+      cursor: pointer; user-select: none; color: var(--muted); font-size: 11.5px;
+      display: inline-flex; align-items: center; gap: 6px; list-style: none;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(42,36,72,0.85);
+      background: rgba(14,11,28,0.55);
+    }
+    .trace-details > summary::-webkit-details-marker { display: none; }
+    .trace-details > summary:hover { color: var(--text); border-color: var(--accent); }
+    .trace-details[open] > summary { color: #e2d4ff; border-color: rgba(155,109,255,0.55); margin-bottom: 6px; }
+    .trace {
+      margin-top: 4px; padding: 8px 10px; border-radius: 8px;
+      background: rgba(12,10,24,0.75); border: 1px solid rgba(42,36,72,0.85);
+      font-size: 11.5px; color: var(--muted); max-height: 260px; overflow-y: auto;
+      white-space: pre-wrap; word-break: break-word;
+    }
     .chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px 10px; }
     .chip, .btn-sec {
       background: var(--panel); color: var(--text); border: 1px solid var(--border);
@@ -844,10 +862,19 @@
         box.appendChild(sBox);
       }
       if (trace) {
+        const det = document.createElement("details");
+        det.className = "trace-details";
+        const sum = document.createElement("summary");
+        const lat = meta && typeof meta.latency_ms === "number" ? ` · ${(meta.latency_ms / 1000).toFixed(1)} с` : "";
+        sum.textContent = `▸ Ход мыслей и данные инструмента${lat}`;
+        det.addEventListener("toggle", () => {
+          sum.textContent = (det.open ? "▾ Скрыть ход мыслей" : "▸ Ход мыслей и данные инструмента") + lat;
+        });
         const metaDiv = document.createElement("div");
         metaDiv.className = "trace";
         metaDiv.textContent = trace;
-        box.appendChild(metaDiv);
+        det.append(sum, metaDiv);
+        box.appendChild(det);
       }
 
       // Кнопка «+ Записать урок» под ответом бота (только для реальных ответов, не «Думаю...»)
@@ -1356,8 +1383,14 @@
           const td1 = document.createElement("td");
           td1.textContent = s.name;
           td1.title = s.command || "";
+          if (s.enabled === false) {
+            td1.style.opacity = "0.55";
+            td1.style.textDecoration = "line-through";
+          }
           const td2 = document.createElement("td");
-          td2.textContent = s.source;
+          const stLabel = s.enabled === false ? " · отключена" : "";
+          td2.textContent = `${s.source}${stLabel}`;
+          if (s.enabled === false) td2.style.color = "var(--muted)";
           tr.appendChild(td1);
           tr.appendChild(td2);
           startupTbody.appendChild(tr);

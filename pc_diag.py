@@ -185,8 +185,32 @@ def get_top_processes(limit: int = 10) -> list[dict[str, object]]:
     return aggregate_processes(data, limit=limit)
 
 
-def get_startup_items() -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
+def _parse_startup_approved_enabled(raw_val: object) -> bool:
+    """
+    В Windows (Explorer\\StartupApproved\\Run и StartupFolder) статус в Диспетчере задач
+    хранится в первом байте бинарного значения: чётный (обычно 0x02 / 0x06) = включена,
+    нечётный (обычно 0x03 / 0x07) = отключена пользователем.
+    """
+    if isinstance(raw_val, (bytes, bytearray)) and len(raw_val) > 0:
+        return (raw_val[0] % 2) == 0
+    return True
+
+
+def _read_startup_approved_map(winreg_mod, hive: int, approved_subkey: str) -> dict[str, bool]:
+    out: dict[str, bool] = {}
+    try:
+        with winreg_mod.OpenKey(hive, approved_subkey, 0, winreg_mod.KEY_READ) as key:
+            count = winreg_mod.QueryInfoKey(key)[1]
+            for i in range(count):
+                name, val, _ = winreg_mod.EnumValue(key, i)
+                out[str(name).casefold()] = _parse_startup_approved_enabled(val)
+    except OSError:
+        pass
+    return out
+
+
+def get_startup_items() -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
     if os.name != "nt":
         return items
 
@@ -194,55 +218,92 @@ def get_startup_items() -> list[dict[str, str]]:
         import winreg
 
         reg_targets = [
-            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
-            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run"),
+            (
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+                "HKCU Run",
+            ),
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+                "HKLM Run",
+            ),
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+                "HKLM32 Run",
+            ),
         ]
-        for hive, subkey, source in reg_targets:
+        for hive, subkey, approved_key, source in reg_targets:
+            approved = _read_startup_approved_map(winreg, hive, approved_key)
             try:
                 with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
                     count = winreg.QueryInfoKey(key)[1]
                     for i in range(count):
                         name, val, _ = winreg.EnumValue(key, i)
+                        is_enabled = approved.get(str(name).casefold(), True)
                         items.append(
                             {
                                 "name": str(name),
                                 "command": str(val)[:180],
                                 "source": source,
+                                "enabled": is_enabled,
+                                "status": "Включена" if is_enabled else "Отключена в Диспетчере задач",
                             }
                         )
             except OSError:
                 continue
+
+        folder_approved_user = _read_startup_approved_map(
+            winreg,
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        )
+        folder_approved_sys = _read_startup_approved_map(
+            winreg,
+            winreg.HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        )
     except ImportError:
-        pass
+        folder_approved_user = {}
+        folder_approved_sys = {}
 
     startup_dirs = [
         (
             Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
             "Папка Startup (пользователь)",
+            folder_approved_user,
         ),
         (
             Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"),
             "Папка Startup (система)",
+            folder_approved_sys,
         ),
     ]
-    for folder, source in startup_dirs:
+    for folder, source, approved in startup_dirs:
         try:
             if not folder.is_dir():
                 continue
             for entry in folder.iterdir():
                 if entry.name.lower() == "desktop.ini":
                     continue
+                is_enabled = approved.get(entry.name.casefold(), True)
                 items.append(
                     {
                         "name": entry.stem,
                         "command": str(entry),
                         "source": source,
+                        "enabled": is_enabled,
+                        "status": "Включена" if is_enabled else "Отключена в Диспетчере задач",
                     }
                 )
         except OSError:
             continue
 
-    items.sort(key=lambda x: (x["source"], x["name"].lower()))
+    items.sort(key=lambda x: (not bool(x.get("enabled", True)), str(x["source"]), str(x["name"]).lower()))
     return items
 
 
@@ -494,9 +555,18 @@ def format_diagnostics_text(snapshot: dict[str, object]) -> str:
     startup = snapshot.get("startup_items")
     if isinstance(startup, list):
         if startup:
-            names = ", ".join(str(s["name"]) for s in startup[:10] if isinstance(s, dict))
-            more = f" и ещё {len(startup) - 10}" if len(startup) > 10 else ""
-            lines.append(f"Автозагрузка ({len(startup)}): {names}{more}")
+            active_st = [s for s in startup if isinstance(s, dict) and s.get("enabled", True) is not False]
+            disabled_st = [s for s in startup if isinstance(s, dict) and s.get("enabled", True) is False]
+            if active_st:
+                names = ", ".join(str(s["name"]) for s in active_st[:10])
+                more = f" и ещё {len(active_st) - 10}" if len(active_st) > 10 else ""
+                lines.append(f"Автозагрузка активная ({len(active_st)}): {names}{more}")
+            else:
+                lines.append("Автозагрузка активная (0): все записи отключены в Диспетчере задач")
+            if disabled_st:
+                d_names = ", ".join(str(s["name"]) for s in disabled_st[:8])
+                d_more = f" и ещё {len(disabled_st) - 8}" if len(disabled_st) > 8 else ""
+                lines.append(f"Отключено в Диспетчере задач ({len(disabled_st)}): {d_names}{d_more}")
         else:
             lines.append("Автозагрузка: список пуст или ограничен правами доступа")
 
