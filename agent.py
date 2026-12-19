@@ -7,6 +7,7 @@ from pathlib import Path
 
 import apps_audit
 import guardian
+import llm_adapter
 import memory_store
 import organizer
 import pc_diag
@@ -29,8 +30,12 @@ from tools import (
 MEMORY_FILE: Path = tools.MEMORY_FILE
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+_DEFAULT_OLLAMA_URL = OLLAMA_URL
+_DEFAULT_OLLAMA_MODEL = OLLAMA_MODEL
 MAX_HISTORY = 6
 MAX_STEPS = 3
+MAX_TOOL_OBSERVATION_CHARS = 3500
+_LAST_LLM_STATS: dict[str, object] = {}
 
 # Инструменты, после которых агент может осмысленно сделать следующий шаг.
 # ВАЖНО: sort_plan намеренно НЕ включён сюда, чтобы агент никогда не вызывал sort_apply
@@ -269,6 +274,45 @@ def build_system_prompt(base_prompt: str = BASE_SYSTEM_PROMPT, *, specialist: st
     return "\n\n".join(blocks)
 
 
+def _truncate_for_llm(text: str, limit: int = MAX_TOOL_OBSERVATION_CHARS) -> str:
+    """Ограничивает объём сырого вывода инструмента для контекста LLM (защита от Context Rot)."""
+    clean = str(text or "")
+    if len(clean) <= limit:
+        return clean
+    return f"{clean[:limit].rstrip()}\n... [обрезано для контекста LLM, всего {len(clean)} симв.]"
+
+
+def get_active_llm_profile() -> llm_adapter.LLMProfile:
+    """
+    Возвращает активный профиль LLM из SQLite.
+    Если в коде или автотестах переопределены OLLAMA_URL / OLLAMA_MODEL — уважает их.
+    """
+    if OLLAMA_URL != _DEFAULT_OLLAMA_URL or OLLAMA_MODEL != _DEFAULT_OLLAMA_MODEL:
+        return llm_adapter.LLMProfile(
+            name=f"Ollama · {OLLAMA_MODEL}",
+            provider="ollama",
+            base_url=OLLAMA_URL,
+            model=OLLAMA_MODEL,
+            api_key_env="",
+            num_ctx=4096,
+            timeout_sec=90,
+            is_active=True,
+        )
+    db_path, legacy = _db_paths()
+    row = memory_store.get_active_llm_profile(db_path=db_path, legacy_json=legacy)
+    return llm_adapter.LLMProfile(
+        id=int(row["id"]) if row.get("id") is not None else None,
+        name=str(row.get("name", "Ollama")),
+        provider=str(row.get("provider", "ollama")),
+        base_url=str(row.get("base_url", OLLAMA_URL)),
+        model=str(row.get("model", OLLAMA_MODEL)),
+        api_key_env=str(row.get("api_key_env", "")),
+        num_ctx=int(row.get("num_ctx", 4096) or 4096),
+        timeout_sec=int(row.get("timeout_sec", 90) or 90),
+        is_active=True,
+    )
+
+
 def call_ollama(
     messages: list[dict[str, str]],
     *,
@@ -276,32 +320,32 @@ def call_ollama(
     format_schema: dict[str, object] | None = None,
     temperature: float = 0.0,
     num_predict: int = 160,
+    profile: llm_adapter.LLMProfile | None = None,
 ) -> str:
-    payload: dict[str, object] = {
-        "model": OLLAMA_MODEL,
-        "messages": messages,
-        "stream": False,
-        "think": False,
-        "options": {
-            "num_ctx": 4096,
-            "num_predict": num_predict,
-            "temperature": temperature,
-        },
-    }
-    if format_schema is not None:
-        payload["format"] = format_schema
-    elif json_mode:
-        payload["format"] = "json"
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    """Единый вызов активного LLM-адаптера (имя call_ollama сохранено для обратной совместимости)."""
+    active = profile or get_active_llm_profile()
+    resp = llm_adapter.chat_with_profile(
+        active,
+        messages,
+        json_mode=json_mode,
+        format_schema=format_schema,
+        temperature=temperature,
+        num_predict=num_predict,
     )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    return str(raw["message"]["content"]).strip()
+    _LAST_LLM_STATS.clear()
+    _LAST_LLM_STATS.update(
+        {
+            "profile_name": active.name,
+            "provider": resp.provider,
+            "model": resp.model,
+            "latency_ms": resp.latency_ms,
+            "prompt_tokens": resp.prompt_tokens,
+            "completion_tokens": resp.completion_tokens,
+            "tokens_per_sec": resp.tokens_per_sec,
+            "finish_reason": resp.finish_reason,
+        }
+    )
+    return resp.content.strip()
 
 
 def _extract_after_keyword(original: str, keywords: tuple[str, ...]) -> str:
@@ -480,7 +524,8 @@ def choose_action_rules(user_text: str, specialist_id: str | None = None) -> tup
 def _format_steps_context(steps: list[dict[str, object]]) -> str:
     lines = []
     for s in steps:
-        lines.append(f"Шаг {s['step']}: {s['action']}({s['arg']!r}) -> {s['observation']}")
+        obs_cut = _truncate_for_llm(str(s["observation"]), 1800)
+        lines.append(f"Шаг {s['step']}: {s['action']}({s['arg']!r}) -> {obs_cut}")
     return "\n".join(lines)
 
 
@@ -525,6 +570,12 @@ def choose_action_llm(
     arg = str(decision.get("arg", "")).strip()
     if action not in TOOLS and action not in ("answer", "done"):
         raise ValueError(f"Неизвестное действие от LLM: {action}")
+    if action == "calc" and not any(ch.isdigit() for ch in arg):
+        return (
+            "answer",
+            "Уточните, пожалуйста, что именно нужно сделать. Для системных настроек Windows (автозагрузка, службы, реестр) "
+            "у меня включён безопасный режим только чтения (Read-Only).",
+        )
     return action, arg
 
 
@@ -545,7 +596,7 @@ def synthesize_reply_llm(
         messages.extend(history[-MAX_HISTORY:])
     if len(steps) == 1:
         step = steps[0]
-        tool_block = f"Инструмент {step['action']} вернул: {step['observation']}"
+        tool_block = f"Инструмент {step['action']} вернул: {_truncate_for_llm(str(step['observation']))}"
     else:
         tool_block = "Результаты выполненных шагов:\n" + _format_steps_context(steps)
     messages.append(
@@ -581,7 +632,7 @@ def advise_performance_llm(snapshot: dict[str, object]) -> dict[str, str]:
         if not advice:
             raise ValueError("Пустой ответ")
         return {"source": "ollama", "advice": advice}
-    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+    except (llm_adapter.LLMError, urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
         alerts = snapshot.get("alerts")
         lines = ["Ollama сейчас недоступна — базовая оценка по правилам:"]
         if isinstance(alerts, list) and alerts:
@@ -614,7 +665,7 @@ def advise_apps_llm(audit: dict[str, object]) -> dict[str, str]:
         if not advice:
             raise ValueError("Пустой ответ")
         return {"source": "ollama", "advice": advice}
-    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+    except (llm_adapter.LLMError, urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
         apps = audit.get("apps") if isinstance(audit.get("apps"), list) else []
         ghosts = [a for a in apps if isinstance(a, dict) and a.get("status") == "ghost"]
         live_anomalies = [
@@ -653,7 +704,7 @@ def choose_action(
             user_text, history=history, steps=steps, specialist_id=specialist_id
         )
         return action, arg, "ollama"
-    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+    except (llm_adapter.LLMError, urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
         if steps:
             return "done", "", "rules"
         action, arg = choose_action_rules(user_text, specialist_id=specialist_id)
@@ -744,6 +795,7 @@ def run_agent(
         user_text,
         forced=specialist,
         rag_only=rag_only,
+        history=history,
         llm_dispatch_fn=lambda msgs, sch: _call_ollama_json_helper(msgs, sch, num_predict=40),
     )
     spec = swarm_router.get_specialist(spec_id)
@@ -777,7 +829,7 @@ def run_agent(
             try:
                 reply = synthesize_rag_reply_llm(user_text, rag_res, history=history)
                 source = "ollama"
-            except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+            except (llm_adapter.LLMError, urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
                 reply = _fallback_rag_reply(rag_res)
                 source = "rules"
 
@@ -878,7 +930,7 @@ def run_agent(
         if source == "ollama":
             try:
                 reply = synthesize_reply_llm(user_text, steps, history=history, specialist_id=spec_id)
-            except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
+            except (llm_adapter.LLMError, urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
                 reply = _fallback_reply(steps)
         else:
             reply = _fallback_reply(steps)
@@ -916,6 +968,7 @@ def run_agent(
         "specialist": specialist_meta,
         "critic": critic_info,
         "memory_slice_count": memory_slice_count,
+        "llm": dict(_LAST_LLM_STATS) if _LAST_LLM_STATS else {},
     }
 
 

@@ -4,13 +4,16 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import agent
 import apps_audit
+import evals
 import guardian
+import llm_adapter
 import memory_store
 import organizer
 import pc_diag
@@ -24,6 +27,57 @@ CHAT_HISTORY: list[dict[str, str]] = []
 CHAT_LOCK = threading.Lock()
 GUARDIAN = guardian.GuardianService(db_paths_provider=agent._db_paths)
 
+OPENAI_GATEWAY_MODELS: list[dict[str, object]] = [
+    {"id": "qwen-agent-auto", "specialist": "auto", "rag_only": False, "desc": "Оркестратор микро-роя + Cortex + Критик"},
+    {"id": "qwen-agent-pc", "specialist": "pc", "rag_only": False, "desc": "Системный инженер Windows 11"},
+    {"id": "qwen-agent-knowledge", "specialist": "knowledge", "rag_only": False, "desc": "Библиотекарь / Файлы / База знаний"},
+    {"id": "qwen-agent-rag", "specialist": "knowledge", "rag_only": True, "desc": "Строгий режим базы знаний (только по документам)"},
+    {"id": "qwen-agent-memory", "specialist": "memory", "rag_only": False, "desc": "Секретарь памяти Cortex"},
+    {"id": "qwen-agent-general", "specialist": "general", "rag_only": False, "desc": "Общий помощник (беседа, calc, time)"},
+]
+
+
+def _public_profiles_payload() -> dict[str, object]:
+    db_path, legacy = agent._db_paths()
+    rows = memory_store.list_llm_profiles(db_path=db_path, legacy_json=legacy)
+    profiles = [
+        llm_adapter.LLMProfile(
+            id=int(r["id"]),
+            name=str(r["name"]),
+            provider=str(r["provider"]),
+            base_url=str(r["base_url"]),
+            model=str(r["model"]),
+            api_key_env=str(r["api_key_env"]),
+            num_ctx=int(r["num_ctx"]),
+            timeout_sec=int(r["timeout_sec"]),
+            is_active=bool(r["is_active"]),
+        ).to_public_dict()
+        for r in rows
+    ]
+    active = agent.get_active_llm_profile().to_public_dict()
+    return {
+        "profiles": profiles,
+        "active": active,
+        "providers": llm_adapter.list_providers_meta(),
+        "presets": llm_adapter.PROVIDER_PRESETS,
+        "gateway_url": f"http://{HOST}:{PORT}/v1",
+        "gateway_models": [m["id"] for m in OPENAI_GATEWAY_MODELS],
+    }
+
+
+def _extract_openai_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return str(content or "")
+
 
 class AgentHandler(BaseHTTPRequestHandler):
     def send_json(self, payload: dict[str, object], status: int = 200) -> None:
@@ -31,8 +85,18 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
 
     def read_json_body(self) -> dict[str, object] | None:
         try:
@@ -64,9 +128,11 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
         if path == "/api/memory":
+            active_prof = agent.get_active_llm_profile().to_public_dict()
             self.send_json(
                 {
-                    "model": agent.OLLAMA_MODEL,
+                    "model": active_prof["model"],
+                    "active_profile": active_prof,
                     "memory": agent.load_memory(),
                     "facts": agent.load_facts(),
                     "categories": list(memory_store.CATEGORIES),
@@ -113,6 +179,38 @@ class AgentHandler(BaseHTTPRequestHandler):
             db_path, legacy = agent._db_paths()
             obs = memory_store.get_observability_summary(db_path=db_path, legacy_json=legacy)
             self.send_json({"observability": obs, "guardian": GUARDIAN.get_status()})
+            return
+        if path == "/api/llm/profiles":
+            self.send_json(_public_profiles_payload())
+            return
+        if path == "/api/evals/history":
+            db_path, legacy = agent._db_paths()
+            runs = memory_store.list_eval_runs(limit=20, db_path=db_path, legacy_json=legacy)
+            self.send_json(
+                {
+                    "runs": runs,
+                    "offline_cases_count": len(evals.load_eval_cases()),
+                    "live_cases_count": len(evals.LIVE_SCENARIOS),
+                    "regression_gate_pct": evals.REGRESSION_GATE_PCT,
+                }
+            )
+            return
+        if path == "/v1/models":
+            now_ts = int(time.time())
+            self.send_json(
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": str(m["id"]),
+                            "object": "model",
+                            "created": now_ts,
+                            "owned_by": "qwen-local-agent",
+                        }
+                        for m in OPENAI_GATEWAY_MODELS
+                    ],
+                }
+            )
             return
         if path == "/api/rag/status":
             probe = qs.get("probe", ["0"])[0] == "1"
@@ -509,6 +607,157 @@ class AgentHandler(BaseHTTPRequestHandler):
             self.send_json({"search": search_res})
             return
 
+        if self.path == "/api/llm/profiles/save":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            try:
+                provider = str(data.get("provider", "ollama")).strip().lower()
+                base_url = llm_adapter.validate_base_url(str(data.get("base_url", "")))
+                api_key_env = llm_adapter.validate_env_var_name(str(data.get("api_key_env", "")))
+                if provider not in llm_adapter.ADAPTER_REGISTRY:
+                    raise llm_adapter.LLMConfigError(f"Неизвестный адаптер '{provider}'.")
+                raw_pid = str(data.get("id", "")).strip()
+                pid = int(raw_pid) if raw_pid.isdigit() else None
+                db_path, legacy = agent._db_paths()
+                saved = memory_store.save_llm_profile(
+                    name=str(data.get("name", "")),
+                    provider=provider,
+                    base_url=base_url,
+                    model=str(data.get("model", "")),
+                    api_key_env=api_key_env,
+                    num_ctx=int(data.get("num_ctx", 4096) or 4096),
+                    timeout_sec=int(data.get("timeout_sec", 90) or 90),
+                    activate=bool(data.get("activate", False)),
+                    profile_id=pid,
+                    db_path=db_path,
+                    legacy_json=legacy,
+                )
+            except (llm_adapter.LLMConfigError, ValueError, TypeError) as err:
+                self.send_json({"error": str(err)}, status=400)
+                return
+            payload = _public_profiles_payload()
+            payload["ok"] = True
+            payload["saved"] = saved
+            self.send_json(payload)
+            return
+
+        if self.path == "/api/llm/profiles/activate":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            raw_id = str(data.get("id", "")).strip()
+            if not raw_id.isdigit():
+                self.send_json({"error": "Укажите числовой id профиля"}, status=400)
+                return
+            db_path, legacy = agent._db_paths()
+            activated = memory_store.set_active_llm_profile(int(raw_id), db_path=db_path, legacy_json=legacy)
+            if activated is None:
+                self.send_json({"error": "Профиль не найден"}, status=404)
+                return
+            payload = _public_profiles_payload()
+            payload["ok"] = True
+            self.send_json(payload)
+            return
+
+        if self.path == "/api/llm/profiles/delete":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            raw_id = str(data.get("id", "")).strip()
+            if not raw_id.isdigit():
+                self.send_json({"error": "Укажите числовой id профиля"}, status=400)
+                return
+            db_path, legacy = agent._db_paths()
+            ok, msg = memory_store.delete_llm_profile(int(raw_id), db_path=db_path, legacy_json=legacy)
+            payload = _public_profiles_payload()
+            payload["ok"] = ok
+            payload["message"] = msg
+            self.send_json(payload, status=200 if ok else 400)
+            return
+
+        if self.path == "/api/llm/profiles/test":
+            data = self.read_json_body()
+            if data is None:
+                data = {}
+            raw_id = str(data.get("id", "")).strip()
+            if raw_id.isdigit():
+                db_path, legacy = agent._db_paths()
+                row = memory_store.get_llm_profile_by_id_or_name(int(raw_id), db_path=db_path, legacy_json=legacy)
+                if row is None:
+                    self.send_json({"error": "Профиль не найден"}, status=404)
+                    return
+                prof = llm_adapter.LLMProfile(
+                    id=int(row["id"]),
+                    name=str(row["name"]),
+                    provider=str(row["provider"]),
+                    base_url=str(row["base_url"]),
+                    model=str(row["model"]),
+                    api_key_env=str(row["api_key_env"]),
+                    num_ctx=int(row["num_ctx"]),
+                    timeout_sec=int(row["timeout_sec"]),
+                    is_active=bool(row["is_active"]),
+                )
+            elif data.get("base_url"):
+                prof = llm_adapter.LLMProfile(
+                    name=str(data.get("name", "Проверка")),
+                    provider=str(data.get("provider", "ollama")),
+                    base_url=str(data.get("base_url", "")),
+                    model=str(data.get("model", "")),
+                    api_key_env=str(data.get("api_key_env", "")),
+                )
+            else:
+                prof = agent.get_active_llm_profile()
+            res = llm_adapter.test_profile_connection(prof)
+            self.send_json({"test": res})
+            return
+
+        if self.path == "/api/evals/run":
+            data = self.read_json_body()
+            if data is None:
+                data = {}
+            mode = str(data.get("mode", "offline")).strip().lower()
+            try:
+                trials = max(1, min(int(data.get("trials", 1) or 1), 3))
+            except (TypeError, ValueError):
+                trials = 1
+            db_path, legacy = agent._db_paths()
+            prof: llm_adapter.LLMProfile | None = None
+            raw_pid = str(data.get("profile_id", "")).strip()
+            if raw_pid.isdigit():
+                row = memory_store.get_llm_profile_by_id_or_name(int(raw_pid), db_path=db_path, legacy_json=legacy)
+                if row is not None:
+                    prof = llm_adapter.LLMProfile(
+                        id=int(row["id"]),
+                        name=str(row["name"]),
+                        provider=str(row["provider"]),
+                        base_url=str(row["base_url"]),
+                        model=str(row["model"]),
+                        api_key_env=str(row["api_key_env"]),
+                        num_ctx=int(row["num_ctx"]),
+                        timeout_sec=int(row["timeout_sec"]),
+                        is_active=bool(row["is_active"]),
+                    )
+            with CHAT_LOCK:
+                summary = evals.run_eval_suite(
+                    mode=mode,
+                    trials=trials,
+                    profile=prof,
+                    save_to_db=True,
+                    db_path=db_path,
+                    legacy_json=legacy,
+                )
+                runs = memory_store.list_eval_runs(limit=20, db_path=db_path, legacy_json=legacy)
+            self.send_json({"ok": True, "summary": summary, "runs": runs})
+            return
+
+        if self.path == "/v1/chat/completions":
+            self._handle_openai_chat_completions()
+            return
+
         if self.path != "/api/chat":
             self.send_json({"error": "Маршрут не найден"}, status=404)
             return
@@ -604,6 +853,170 @@ class AgentHandler(BaseHTTPRequestHandler):
         result["memory"] = [str(f["content"]) for f in facts]
         self.send_json(result)
 
+    def _handle_openai_chat_completions(self) -> None:
+        """
+        Входящий OpenAI-совместимый шлюз (/v1/chat/completions) для VS Code Copilot BYOK,
+        OpenCode, Codex CLI, Cline, Continue и Open WebUI.
+        Поддерживает stream: false (JSON) и честный SSE stream: true (chat.completion.chunk + [DONE]).
+        """
+        data = self.read_json_body()
+        if data is None:
+            self.send_json({"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}}, status=400)
+            return
+        raw_messages = data.get("messages")
+        if not isinstance(raw_messages, list) or not raw_messages:
+            self.send_json({"error": {"message": "messages must be a non-empty list", "type": "invalid_request_error"}}, status=400)
+            return
+
+        req_model = str(data.get("model") or "qwen-agent-auto").strip()
+        gw_match = next((m for m in OPENAI_GATEWAY_MODELS if m["id"] == req_model), None)
+        specialist = str(gw_match["specialist"]) if gw_match else "auto"
+        rag_only = bool(gw_match["rag_only"]) if gw_match else False
+
+        history: list[dict[str, str]] = []
+        last_user = ""
+        for item in raw_messages:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role", "user")).strip().lower()
+            text = _extract_openai_text(item.get("content", "")).strip()
+            if not text or role == "system":
+                continue
+            if role == "user":
+                if last_user:
+                    history.append({"role": "user", "content": last_user})
+                last_user = text
+            elif role == "assistant":
+                if last_user:
+                    history.append({"role": "user", "content": last_user})
+                    last_user = ""
+                history.append({"role": "assistant", "content": text})
+
+        if not last_user:
+            self.send_json({"error": {"message": "No user message found", "type": "invalid_request_error"}}, status=400)
+            return
+
+        stream = bool(data.get("stream", False))
+        stream_opts = data.get("stream_options") if isinstance(data.get("stream_options"), dict) else {}
+        include_usage = bool(stream_opts.get("include_usage", False))
+
+        with CHAT_LOCK:
+            db_path, legacy = agent._db_paths()
+            t0 = time.perf_counter()
+            result = agent.run_agent(
+                last_user,
+                history=history[-agent.MAX_HISTORY:],
+                rag_only=rag_only,
+                specialist=specialist,
+                enable_critic=True,
+            )
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            spec_info = result.get("specialist") if isinstance(result.get("specialist"), dict) else {}
+            crit_info = result.get("critic") if isinstance(result.get("critic"), dict) else {}
+            steps = result.get("steps")
+            memory_store.record_agent_run(
+                session_id=None,
+                source=f"v1:{result.get('source', 'ollama')}",
+                specialist_id=str(spec_info.get("id", "general")),
+                specialist_name=str(spec_info.get("name", "")),
+                critic_status=str(crit_info.get("status", "skipped")),
+                steps_count=len(steps) if isinstance(steps, list) else 0,
+                latency_ms=latency_ms,
+                rag_only=rag_only,
+                error_text="",
+                db_path=db_path,
+                legacy_json=legacy,
+            )
+
+        reply = str(result.get("reply", ""))
+        llm_meta = result.get("llm") if isinstance(result.get("llm"), dict) else {}
+        prompt_tokens = int(llm_meta.get("prompt_tokens", 0) or max(1, len(last_user) // 4))
+        completion_tokens = int(llm_meta.get("completion_tokens", 0) or max(1, len(reply) // 4))
+        usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+        created_ts = int(time.time())
+
+        if not stream:
+            self.send_json(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion",
+                    "created": created_ts,
+                    "model": req_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": usage,
+                }
+            )
+            return
+
+        # Настоящий SSE-стриминг (требование VS Code Copilot BYOK, OpenCode, Codex CLI)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+
+        def _send_sse(obj: dict[str, object]) -> None:
+            line = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        # Первый чанк с ролью assistant (без пустого tool_calls: [])
+        _send_sse(
+            {
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created_ts,
+                "model": req_model,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+            }
+        )
+        chunk_size = 64
+        for idx in range(0, len(reply), chunk_size):
+            piece = reply[idx : idx + chunk_size]
+            _send_sse(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                }
+            )
+        _send_sse(
+            {
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created_ts,
+                "model": req_model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+        )
+        if include_usage:
+            _send_sse(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": req_model,
+                    "choices": [],
+                    "usage": usage,
+                }
+            )
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
     def log_message(self, format: str, *args: object) -> None:
         return
 
@@ -612,7 +1025,10 @@ def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), AgentHandler)
     url = f"http://{HOST}:{PORT}"
     GUARDIAN.start()
-    print(f"Веб-интерфейс Qwen Agent v2.6 запущен: {url}")
+    active_p = agent.get_active_llm_profile()
+    print(f"Веб-интерфейс Qwen Agent v2.7 запущен: {url}")
+    print(f"Активный LLM-профиль: {active_p.name} ({active_p.provider} / {active_p.model})")
+    print(f"OpenAI-совместимый шлюз для VS Code / OpenCode / Codex: {url}/v1")
     print("Хранитель дома запущен в фоне (GPU/LLM в фоне не используются).")
     print("Для остановки нажмите Ctrl+C в этом окне.")
     if "--no-browser" not in sys.argv:

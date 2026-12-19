@@ -17,7 +17,7 @@ SPECIALISTS: dict[str, dict[str, object]] = {
             '- "perf": подробная диагностика (GPU/VRAM, Ollama, топ процессов, автозагрузка, схема питания, %TEMP%). В arg передай "".\n'
             '- "apps_audit": аудит установленных приложений Windows (игры-призраки, битые размеры вроде 1.3 ТБ — строго чтение). В arg передай название (напр. "South Park") или "" для общей сводки.\n'
             '- "done": все нужные данные уже собраны. В arg передай "".\n'
-            '- "answer": краткий живой ответ на русском от лица Системного инженера (в т.ч. на вопросы «что ты умеешь?»).'
+            '- "answer": краткий живой ответ на русском от лица Системного инженера (в т.ч. на вопросы «что ты умеешь?» и на просьбы изменить автозагрузку/службы/реестр вроде «сделай это» — честно ответь, что у тебя безопасный режим Read-Only).'
         ),
         "reply_prompt": (
             "Ты Системный инженер Windows 11. Ответь кратко и точно на русском, "
@@ -86,7 +86,7 @@ SPECIALISTS: dict[str, dict[str, object]] = {
             "Ты Общий локальный помощник на Windows. Выбери ОДНО действие и верни строго JSON "
             '{"action": "...", "arg": "..."}.\n'
             "Доступные действия:\n"
-            '- "calc": точная математика. В arg передай ТОЛЬКО выражение (например "15 * 3"), НЕ вычисляй в уме.\n'
+            '- "calc": точная математика ТОЛЬКО если в запросе есть цифры и арифметика. В arg передай ТОЛЬКО выражение (например "15 * 3"), НЕ вызывай calc без чисел и на фразах вроде «сделай это».\n'
             '- "time": текущая дата и время. В arg передай "".\n'
             '- "done": данные уже собраны. В arg передай "".\n'
             '- "answer": краткий естественный ответ на русском от лица Общего помощника (ты отвечаешь за беседу, математику и время, а Оркестратор лишь распределяет запросы между специалистами).'
@@ -310,11 +310,43 @@ def _heuristic_specialist(user_text: str) -> str | None:
     return None
 
 
+_FOLLOWUP_PHRASES = {
+    "сделай это",
+    "выполни это",
+    "сделай",
+    "выполни",
+    "давай",
+    "продолжай",
+    "подробнее",
+    "расскажи подробнее",
+    "покажи подробнее",
+    "удали их",
+    "отключи их",
+    "убери их",
+    "почини это",
+    "исправь это",
+}
+
+
+def _infer_specialist_from_history(history: list[dict[str, str]] | None) -> str | None:
+    if not history:
+        return None
+    for msg in reversed(history[-4:]):
+        content = str(msg.get("content", "")).strip()
+        if not content:
+            continue
+        found = _heuristic_specialist(content)
+        if found is not None:
+            return found
+    return None
+
+
 def route_specialist(
     user_text: str,
     *,
     forced: str = "auto",
     rag_only: bool = False,
+    history: list[dict[str, str]] | None = None,
     llm_dispatch_fn: Callable[[list[dict[str, str]], dict[str, object]], str] | None = None,
 ) -> tuple[str, str]:
     """Возвращает (specialist_id, route_reason)."""
@@ -328,6 +360,12 @@ def route_specialist(
     heur = _heuristic_specialist(user_text)
     if heur is not None:
         return heur, "rules"
+
+    norm = re.sub(r"[!?.]+$", "", (user_text or "").strip().lower())
+    if norm in _FOLLOWUP_PHRASES or (len(norm.split()) <= 3 and any(w in norm for w in ("сделай", "выполни", "отключи", "удали", "подробнее"))):
+        hist_spec = _infer_specialist_from_history(history)
+        if hist_spec is not None:
+            return hist_spec, "history_context"
 
     if llm_dispatch_fn is not None:
         try:

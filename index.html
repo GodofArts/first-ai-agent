@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Qwen Agent v2.6 — Микро-рой, Cortex, База знаний и Хранитель дома</title>
+  <title>Qwen Agent v2.7 — Универсальный LLM-адаптер, Evals, Микро-рой и Хранитель дома</title>
   <style>
     :root {
       --bg: #0c0a18;
@@ -302,7 +302,7 @@
 </head>
 <body>
   <header>
-    <div class="brand">✦ Qwen Agent <span class="badge" id="model-badge">qwen3.5:4b</span></div>
+    <div class="brand">✦ Qwen Agent <span class="badge" id="model-badge" title="Нажмите, чтобы переключить модель или LLM-адаптер" style="cursor:pointer;">qwen3.5:4b</span></div>
     <div class="tabs">
       <button class="tab-btn active" id="btn-tab-chat" type="button">Чат</button>
       <button class="tab-btn" id="btn-tab-rag" type="button">База знаний</button>
@@ -543,6 +543,81 @@
           </table>
         </div>
       </div>
+    </div>
+
+    <div class="card" id="llm-adapter-card">
+      <div class="card-head">
+        <h2>Универсальный LLM-адаптер + Шлюз для VS Code / OpenCode / Codex</h2>
+        <div class="btn-row">
+          <button class="btn-sec" id="llm-refresh-btn" type="button">Обновить профили</button>
+          <button class="btn-primary" id="llm-test-active-btn" type="button">Проверить активную модель</button>
+        </div>
+      </div>
+      <div id="llm-status-box" style="margin-bottom: 10px;"></div>
+      <div class="table-wrap" style="margin-bottom: 12px;">
+        <h3>Профили моделей (ключи читаются ТОЛЬКО из .env / переменных среды)</h3>
+        <table>
+          <thead><tr><th>Профиль</th><th>Адаптер</th><th>Модель / Адрес</th><th>Ключ (.env)</th><th>Действия</th></tr></thead>
+          <tbody id="llm-profiles-tbody"><tr><td colspan="5">Загрузка профилей...</td></tr></tbody>
+        </table>
+      </div>
+      <div class="btn-row" id="llm-presets-row" style="margin-bottom: 10px;"></div>
+      <div class="sort-controls" style="margin-bottom: 8px;">
+        <input id="llm-name-input" type="text" placeholder="Название профиля (напр. Magnitude Qwen3.6)" />
+        <select id="llm-provider-select">
+          <option value="ollama">ollama (нативный)</option>
+          <option value="openai_compat">openai_compat (Magnitude / LM Studio / OpenAI / DeepSeek / GitHub)</option>
+          <option value="anthropic">anthropic (Claude API)</option>
+          <option value="gemini">gemini (Google Gemini API)</option>
+        </select>
+        <input id="llm-url-input" type="text" placeholder="Base URL (напр. http://127.0.0.1:8000/v1)" />
+      </div>
+      <div class="sort-controls" style="margin-bottom: 8px;">
+        <input id="llm-model-input" type="text" placeholder="Имя модели (напр. qwen3.6-35b-a3b)" />
+        <input id="llm-env-input" type="text" placeholder="Имя переменной в .env (опционально, напр. OPENAI_API_KEY)" />
+        <button class="btn-ok" id="llm-save-btn" type="button">Сохранить профиль</button>
+      </div>
+      <div class="muted-note" id="llm-gateway-note">
+        Входящий OpenAI-совместимый SSE-шлюз для VS Code (Copilot BYOK / Cline / Continue), OpenCode и Codex CLI:
+        <strong>http://127.0.0.1:8765/v1</strong> (модели: <code>qwen-agent-auto</code>, <code>qwen-agent-pc</code>, <code>qwen-agent-knowledge</code>, <code>qwen-agent-rag</code>).
+      </div>
+    </div>
+
+    <div class="card" id="evals-card">
+      <div class="card-head">
+        <h2>Авто-экзамен качества (Evals · Regression / Capability / pass^k / tok/s)</h2>
+        <div class="btn-row">
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text);">
+            <span>Прогонов (k):</span>
+            <select id="evals-trials-select" style="padding:4px 8px; font-size:12.5px;">
+              <option value="1" selected>1 (быстро)</option>
+              <option value="3">3 (pass@3 / pass^3)</option>
+            </select>
+          </label>
+          <button class="btn-primary" id="evals-run-offline-btn" type="button">Быстрый экзамен (офлайн, 30 кейсов)</button>
+          <button class="btn-warn" id="evals-run-live-btn" type="button">Живой экзамен текущей модели</button>
+        </div>
+      </div>
+      <div id="evals-status-box" style="margin-bottom: 10px;"></div>
+      <div class="table-wrap" style="margin-bottom: 10px;">
+        <h3>История прогонов (сравнение моделей в цифрах)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Время</th>
+              <th>Режим</th>
+              <th>Профиль / Модель</th>
+              <th>Итог</th>
+              <th>Regression</th>
+              <th>pass^k</th>
+              <th>p50 / p95</th>
+              <th>Скорость</th>
+            </tr>
+          </thead>
+          <tbody id="evals-history-tbody"><tr><td colspan="8">Запустите экзамен, чтобы увидеть метрики...</td></tr></tbody>
+        </table>
+      </div>
+      <div id="evals-failed-box" class="advice-box" style="display: none;"></div>
     </div>
 
     <details class="apps-spoiler" id="all-apps-details">
@@ -798,6 +873,8 @@
           loadDiagnostics();
         }
         loadObservability();
+        loadLlmProfiles();
+        loadEvalsHistory();
       }
     }
     btnTabChat.addEventListener("click", () => switchTab("chat"));
@@ -1059,9 +1136,21 @@
     async function loadMemory() {
       const res = await fetch("/api/memory");
       const data = await res.json();
-      if (data.model) modelEl.textContent = data.model;
+      if (data.active_profile) {
+        modelEl.textContent = `${data.active_profile.provider} · ${data.active_profile.model}`;
+      } else if (data.model) {
+        modelEl.textContent = data.model;
+      }
       renderMemory(data.facts || data.memory);
     }
+
+    modelEl.addEventListener("click", () => {
+      switchTab("pc");
+      setTimeout(() => {
+        const card = document.getElementById("llm-adapter-card");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+    });
 
     function renderSessions(sessions) {
       sessionsListEl.innerHTML = "";
@@ -2507,13 +2596,312 @@
       }
     });
 
+    /* ----- Универсальный LLM-адаптер и Авто-экзамен (v2.7) ----- */
+
+    const llmStatusBox = document.getElementById("llm-status-box");
+    const llmProfilesTbody = document.getElementById("llm-profiles-tbody");
+    const llmPresetsRow = document.getElementById("llm-presets-row");
+    const llmNameInput = document.getElementById("llm-name-input");
+    const llmProviderSelect = document.getElementById("llm-provider-select");
+    const llmUrlInput = document.getElementById("llm-url-input");
+    const llmModelInput = document.getElementById("llm-model-input");
+    const llmEnvInput = document.getElementById("llm-env-input");
+    const llmSaveBtn = document.getElementById("llm-save-btn");
+    const llmRefreshBtn = document.getElementById("llm-refresh-btn");
+    const llmTestActiveBtn = document.getElementById("llm-test-active-btn");
+
+    const evalsStatusBox = document.getElementById("evals-status-box");
+    const evalsTrialsSelect = document.getElementById("evals-trials-select");
+    const evalsRunOfflineBtn = document.getElementById("evals-run-offline-btn");
+    const evalsRunLiveBtn = document.getElementById("evals-run-live-btn");
+    const evalsHistoryTbody = document.getElementById("evals-history-tbody");
+    const evalsFailedBox = document.getElementById("evals-failed-box");
+
+    function setBoxAlert(container, kind, text) {
+      container.innerHTML = "";
+      if (!text) return;
+      const div = document.createElement("div");
+      div.className = kind === "ok" ? "alert-ok" : (kind === "err" ? "alert-err" : "alert-item");
+      div.textContent = text;
+      container.appendChild(div);
+    }
+
+    function renderLlmProfiles(payload) {
+      if (!payload) return;
+      if (payload.active) {
+        modelEl.textContent = `${payload.active.provider} · ${payload.active.model}`;
+      }
+      const list = Array.isArray(payload.profiles) ? payload.profiles : [];
+      llmProfilesTbody.innerHTML = "";
+      if (list.length === 0) {
+        llmProfilesTbody.innerHTML = '<tr><td colspan="5">Профилей нет.</td></tr>';
+      } else {
+        list.forEach((p) => {
+          const tr = document.createElement("tr");
+          const tdName = document.createElement("td");
+          tdName.textContent = p.name;
+          if (p.is_active) {
+            const b = document.createElement("span");
+            b.className = "pill pill-ok";
+            b.style.marginLeft = "6px";
+            b.textContent = "Активен";
+            tdName.appendChild(b);
+          }
+          const tdProv = document.createElement("td");
+          tdProv.textContent = p.provider;
+          const tdMod = document.createElement("td");
+          const mDiv = document.createElement("div");
+          mDiv.style.fontWeight = "600";
+          mDiv.textContent = p.model;
+          const uDiv = document.createElement("div");
+          uDiv.className = "sub-cell";
+          uDiv.textContent = p.base_url;
+          tdMod.append(mDiv, uDiv);
+
+          const tdKey = document.createElement("td");
+          if (!p.api_key_env) {
+            tdKey.textContent = "Не нужен";
+            tdKey.className = "sub-cell";
+          } else {
+            const pill = document.createElement("span");
+            pill.className = p.has_api_key ? "pill pill-ok" : "pill pill-anomaly";
+            pill.textContent = `${p.api_key_env} (${p.has_api_key ? "OK" : "нет в .env"})`;
+            tdKey.appendChild(pill);
+          }
+
+          const tdAct = document.createElement("td");
+          tdAct.className = "btn-row";
+          if (!p.is_active) {
+            const actBtn = document.createElement("button");
+            actBtn.type = "button";
+            actBtn.className = "btn-ok";
+            actBtn.style.padding = "3px 9px";
+            actBtn.style.fontSize = "12px";
+            actBtn.textContent = "Активировать";
+            actBtn.addEventListener("click", () => activateLlmProfile(p.id));
+            tdAct.appendChild(actBtn);
+          }
+          const testBtn = document.createElement("button");
+          testBtn.type = "button";
+          testBtn.className = "btn-sec";
+          testBtn.style.padding = "3px 9px";
+          testBtn.style.fontSize = "12px";
+          testBtn.textContent = "Тест";
+          testBtn.addEventListener("click", () => testLlmProfile(p.id));
+          tdAct.appendChild(testBtn);
+          if (!p.is_active) {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn-sec";
+            delBtn.style.padding = "3px 9px";
+            delBtn.style.fontSize = "12px";
+            delBtn.textContent = "×";
+            delBtn.title = "Удалить профиль";
+            delBtn.addEventListener("click", () => deleteLlmProfile(p.id));
+            tdAct.appendChild(delBtn);
+          }
+          tr.append(tdName, tdProv, tdMod, tdKey, tdAct);
+          llmProfilesTbody.appendChild(tr);
+        });
+      }
+
+      const presets = Array.isArray(payload.presets) ? payload.presets : [];
+      if (llmPresetsRow.childElementCount === 0 && presets.length > 0) {
+        const lbl = document.createElement("span");
+        lbl.className = "muted-note";
+        lbl.style.margin = "0";
+        lbl.textContent = "Шаблоны:";
+        llmPresetsRow.appendChild(lbl);
+        presets.forEach((pr) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          btn.textContent = pr.label;
+          btn.addEventListener("click", () => {
+            llmNameInput.value = pr.label;
+            llmProviderSelect.value = pr.provider;
+            llmUrlInput.value = pr.base_url;
+            llmModelInput.value = pr.model;
+            llmEnvInput.value = pr.api_key_env || "";
+          });
+          llmPresetsRow.appendChild(btn);
+        });
+      }
+    }
+
+    async function loadLlmProfiles() {
+      try {
+        const res = await fetch("/api/llm/profiles");
+        const data = await res.json();
+        if (res.ok) renderLlmProfiles(data);
+      } catch (_) {}
+    }
+
+    async function activateLlmProfile(id) {
+      const res = await fetch("/api/llm/profiles/activate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        renderLlmProfiles(data);
+        setBoxAlert(llmStatusBox, "ok", `Активный профиль переключён: ${data.active.name} (${data.active.model}). Перезапуск не требуется.`);
+      } else {
+        setBoxAlert(llmStatusBox, "err", data.error || "Не удалось переключить профиль");
+      }
+    }
+
+    async function deleteLlmProfile(id) {
+      const res = await fetch("/api/llm/profiles/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json();
+      renderLlmProfiles(data);
+      setBoxAlert(llmStatusBox, res.ok ? "ok" : "err", data.message || data.error || "");
+    }
+
+    async function testLlmProfile(id = null) {
+      setBoxAlert(llmStatusBox, "warn", "Проверяю связь с сервером модели...");
+      try {
+        const res = await fetch("/api/llm/profiles/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(id ? { id } : {}),
+        });
+        const data = await res.json();
+        const t = data.test || {};
+        setBoxAlert(llmStatusBox, t.ok ? "ok" : "err", t.message || data.error || "Нет ответа");
+      } catch (err) {
+        setBoxAlert(llmStatusBox, "err", "Ошибка проверки связи: " + err.message);
+      }
+    }
+
+    llmRefreshBtn.addEventListener("click", loadLlmProfiles);
+    llmTestActiveBtn.addEventListener("click", () => testLlmProfile(null));
+    llmSaveBtn.addEventListener("click", async () => {
+      const res = await fetch("/api/llm/profiles/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: llmNameInput.value.trim(),
+          provider: llmProviderSelect.value,
+          base_url: llmUrlInput.value.trim(),
+          model: llmModelInput.value.trim(),
+          api_key_env: llmEnvInput.value.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        renderLlmProfiles(data);
+        setBoxAlert(llmStatusBox, "ok", `Профиль «${data.saved.name}» сохранён.`);
+        llmNameInput.value = "";
+      } else {
+        setBoxAlert(llmStatusBox, "err", data.error || "Ошибка сохранения профиля");
+      }
+    });
+
+    function renderEvalsHistory(runs) {
+      evalsHistoryTbody.innerHTML = "";
+      const list = Array.isArray(runs) ? runs : [];
+      if (list.length === 0) {
+        evalsHistoryTbody.innerHTML = '<tr><td colspan="8">Прогонов пока нет — нажмите «Быстрый экзамен (офлайн, 30 кейсов)».</td></tr>';
+        return;
+      }
+      list.slice(0, 12).forEach((r) => {
+        const tr = document.createElement("tr");
+        const tdTime = document.createElement("td");
+        tdTime.className = "sub-cell";
+        tdTime.textContent = (r.created_at || "").slice(5, 16);
+        const tdMode = document.createElement("td");
+        const mPill = document.createElement("span");
+        mPill.className = r.mode === "live" ? "pill pill-anomaly" : "pill pill-prot";
+        mPill.textContent = r.mode === "live" ? `live (k=${r.trials || 1})` : "offline";
+        tdMode.appendChild(mPill);
+        const tdProf = document.createElement("td");
+        tdProf.textContent = `${r.model || r.profile_name} (${r.provider})`;
+        const tdScore = document.createElement("td");
+        tdScore.textContent = `${r.passed_cases}/${r.total_cases} (${r.score_pct}%)`;
+        const tdReg = document.createElement("td");
+        const regPill = document.createElement("span");
+        regPill.className = Number(r.regression_pct) >= 95 ? "pill pill-ok" : "pill pill-ghost";
+        regPill.textContent = `${r.regression_pct}%`;
+        tdReg.appendChild(regPill);
+        const tdPow = document.createElement("td");
+        tdPow.textContent = `${r.pass_pow_k_pct}%`;
+        const tdLat = document.createElement("td");
+        tdLat.className = "sub-cell";
+        tdLat.textContent = `${r.p50_ms} / ${r.p95_ms} мс`;
+        const tdTok = document.createElement("td");
+        tdTok.textContent = Number(r.avg_tok_s) > 0 ? `${r.avg_tok_s} tok/s` : "—";
+        tr.append(tdTime, tdMode, tdProf, tdScore, tdReg, tdPow, tdLat, tdTok);
+        evalsHistoryTbody.appendChild(tr);
+      });
+    }
+
+    async function loadEvalsHistory() {
+      try {
+        const res = await fetch("/api/evals/history");
+        const data = await res.json();
+        if (res.ok && data.runs) renderEvalsHistory(data.runs);
+      } catch (_) {}
+    }
+
+    async function runEvals(mode) {
+      evalsRunOfflineBtn.disabled = true;
+      evalsRunLiveBtn.disabled = true;
+      const trials = mode === "live" ? Number(evalsTrialsSelect.value || 1) : 1;
+      setBoxAlert(evalsStatusBox, "warn", mode === "live"
+        ? `Запущен живой экзамен текущей модели (прогонов k=${trials})... Это займёт 20–90 сек.`
+        : "Запущен быстрый офлайн-экзамен (30 кейсов)...");
+      evalsFailedBox.style.display = "none";
+      try {
+        const res = await fetch("/api/evals/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode, trials }),
+        });
+        const data = await res.json();
+        if (data.runs) renderEvalsHistory(data.runs);
+        const s = data.summary || {};
+        if (!res.ok) {
+          setBoxAlert(evalsStatusBox, "err", data.error || "Ошибка запуска Evals");
+          return;
+        }
+        const gateOk = !!s.quality_gate_passed;
+        setBoxAlert(
+          evalsStatusBox,
+          gateOk ? "ok" : "err",
+          `Готово [${s.mode}]: ${s.passed_cases}/${s.total_cases} (${s.score_pct}%) | Regression: ${s.regression_pct}% | pass^k: ${s.pass_pow_k_pct}% | p95: ${s.p95_ms} мс` +
+            (s.avg_tok_s > 0 ? ` | ${s.avg_tok_s} tok/s` : "")
+        );
+        const failed = Array.isArray(s.failed_cases) ? s.failed_cases : [];
+        if (failed.length > 0) {
+          evalsFailedBox.style.display = "block";
+          evalsFailedBox.textContent =
+            `Проваленные кейсы (${failed.length}):\n` +
+            failed.map((f) => `- [${f.id}] ${f.title}: ${f.reason}\n  trace: ${f.transcript}`).join("\n");
+        }
+      } catch (err) {
+        setBoxAlert(evalsStatusBox, "err", "Ошибка Evals: " + err.message);
+      } finally {
+        evalsRunOfflineBtn.disabled = false;
+        evalsRunLiveBtn.disabled = false;
+      }
+    }
+
+    evalsRunOfflineBtn.addEventListener("click", () => runEvals("offline"));
+    evalsRunLiveBtn.addEventListener("click", () => runEvals("live"));
+
     async function initApp() {
       await loadMemory();
       const sessions = await loadSessions();
       if (sessions.length > 0) {
         await openSession(sessions[0].id);
       } else {
-        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.6 (Микро-рой + Память Cortex + База знаний + Хранитель дома).");
+        addMsg("bot", "Привет! Я твой локальный Qwen Agent v2.7 (Универсальный LLM-адаптер + OpenAI SSE-шлюз + Evals + Микро-рой + Хранитель дома).");
       }
       await loadGuardianStatus();
       setInterval(() => {

@@ -178,8 +178,14 @@ def eval_math(node: ast.AST) -> float:
 
 
 def tool_calc(expression: str) -> str:
+    clean = (expression or "").strip()
+    if not clean or not any(ch.isdigit() for ch in clean):
+        return (
+            "Ошибка вычисления: инструмент calc принимает только арифметическое выражение с числами "
+            "(например '15 * 4'). Если пользователь просит действие с системой или пояснение — ответь текстом без calc."
+        )
     try:
-        tree = ast.parse(expression.strip(), mode="eval")
+        tree = ast.parse(clean, mode="eval")
         return str(eval_math(tree.body))
     except (SyntaxError, ValueError, ZeroDivisionError) as err:
         return f"Ошибка вычисления: {err}"
