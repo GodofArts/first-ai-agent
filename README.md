@@ -1,6 +1,13 @@
-# First AI Agent v2.7 (Universal LLM Adapter + OpenAI SSE Gateway + Evals + Micro-Swarm + Cortex + RAG + Guardian)
+# First AI Agent v3.0 (MCP Client + Universal LLM Adapter + OpenAI SSE Gateway + Evals + Micro-Swarm + Cortex + RAG + Guardian)
 
 Локальный ИИ-помощник и координатор ПК для Windows на чистом Python (стандартная библиотека, **0 сторонних зависимостей**), универсально работающий в **обе стороны**: подключается к **любой локальной, серверной или облачной модели** (`Ollama`, `Magnitude`, `LM Studio`, `llama.cpp`, `vLLM`, `OpenAI/Codex`, `GitHub Models`, `DeepSeek`, `Anthropic Claude`, `Google Gemini` + плагинный `register_adapter`) и одновременно выступает как **OpenAI-совместимый SSE-шлюз (`http://127.0.0.1:8765/v1`)** для **VS Code (Copilot BYOK / Cline / Continue), OpenCode и Codex CLI**. Оснащён авто-экзаменом качества **`evals.py`**, микро-роем специалистов, памятью Cortex, базой знаний RAG и фоновым «Хранителем дома».
+
+## Возможности v3.0
+- **Свой универсальный MCP-клиент (`mcp_client.py`) и 5-й специалист «Аналитик / MCP» (`analytics`):**
+  - Поддерживает два официальных транспорта без внешних зависимостей: локальный **`stdio`** (первое подключение — read-only база «Крепкий Орешек») и сетевой **`Streamable HTTP`** (JSON + request-scoped SSE, Bearer-токен строго из `.env`, честный офлайн-статус при выключенном ПК/обрыве VPN).
+  - Многослойная защита (Anthropic MCP Spec 2025/2026 + OWASP MCP Top 10 + NVIDIA + Google ADK): **Read-Only + Allowlist** (не доверяем аннотациям серверов вслепую), **Schema Pinning (SHA-256)** от подмены инструментов (*rug pull*), **Data Fencing** (`<mcp_tool_data>...</mcp_tool_data>`) против *Indirect Prompt Injection* и журнал аудита `mcp_audit_log` в SQLite.
+  - Встроенный **Детектор вранья по цифрам** в Критике: сверяет числа в ответе Аналитика с реальными данными из MCP SQL.
+  - 4-я чистая вкладка **«Интеграции и ИИ»** (по стандарту Open WebUI / Cursor / LM Studio): управление MCP-серверами + аудит, Универсальный LLM-адаптер + шлюз `/v1` (`qwen-agent-analytics`) и Авто-экзамен Evals (36 офлайн-кейсов).
 
 ## Возможности v2.7
 - **Универсальный плагинный LLM-адаптер (`llm_adapter.py`):**
@@ -99,9 +106,10 @@ python -X utf8 evals.py --live --trials 3
 - `organizer.py` — безопасная группировка/сортировка файлов (`dry-run` → `apply` → `undo`).
 - `apps_audit.py` — аудит установленных приложений Windows (реестр `Uninstall`), детекция призраков/аномалий и ручная очистка с `.reg`-бэкапами и UAC.
 - `llm_adapter.py` — универсальный плагинный LLM-адаптер (`ollama`, `openai_compat`, `anthropic`, `gemini`, `register_adapter`, чтение ключей строго из `.env`, очистка `<think>`).
-- `evals.py`, `eval_cases.json` — авто-экзамен качества (30 кейсов `regression`/`capability`, `offline` и `live` с `pass@k`/`pass^k`/`tok/s`/`p50-p95`, Quality Gate).
+- `evals.py`, `eval_cases.json` — авто-экзамен качества (36 кейсов `regression`/`capability`, `offline` и `live` с `pass@k`/`pass^k`/`tok/s`/`p50-p95`, Quality Gate).
+- `mcp_client.py` — универсальный MCP-клиент (`stdio` + `streamable_http`, Schema Pinning SHA-256, Read-Only Allowlist, Data Fencing, аудит в SQLite).
 - `guardian.py` — фоновый «Хранитель дома» (лёгкий мониторинг ПК с учётом батареи, дедупликация/cooldown, тихий режим игр-призраков, системные Windows-уведомления).
 - `agent.py` — ядро многошагового ReAct, клиент через `llm_adapter`, Context Cap, генератор советов и консольный интерфейс.
-- `web.py`, `index.html` — локальный HTTP-сервер с OpenAI SSE-шлюзом (`/v1/models`, `/v1/chat/completions`) и веб-интерфейс с 3 вкладками («Чат», «База знаний», «ПК и порядок»).
-- `test_agent.py`, `test_web.py`, `test_v21.py`, `test_v22.py`, `test_v23.py`, `test_v24.py`, `test_v25.py`, `test_v26.py`, `test_v27.py` — модульные и HTTP-тесты.
+- `web.py`, `index.html` — локальный HTTP-сервер с OpenAI SSE-шлюзом (`/v1/models`, `/v1/chat/completions`) и веб-интерфейс с 4 вкладками («Чат», «База знаний», «ПК и порядок», «Интеграции и ИИ»).
+- `test_agent.py`, `test_web.py`, `test_v21.py`..`test_v30.py` — модульные и HTTP-тесты.
 - `.gitignore` — исключает `__pycache__/`, `.venv/`, `.env`, `*.db`, `*.db-wal`, `*.db-shm`, `memory.json`, `sort_plan.json`, `sort_undo.json`, `pc_history.json`, `reg_backups/`, `apps_cleanup_history.json`.

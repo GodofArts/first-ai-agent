@@ -14,6 +14,7 @@ import apps_audit
 import evals
 import guardian
 import llm_adapter
+import mcp_client
 import memory_store
 import organizer
 import pc_diag
@@ -33,6 +34,7 @@ OPENAI_GATEWAY_MODELS: list[dict[str, object]] = [
     {"id": "qwen-agent-knowledge", "specialist": "knowledge", "rag_only": False, "desc": "Библиотекарь / Файлы / База знаний"},
     {"id": "qwen-agent-rag", "specialist": "knowledge", "rag_only": True, "desc": "Строгий режим базы знаний (только по документам)"},
     {"id": "qwen-agent-memory", "specialist": "memory", "rag_only": False, "desc": "Секретарь памяти Cortex"},
+    {"id": "qwen-agent-analytics", "specialist": "analytics", "rag_only": False, "desc": "Аналитик / MCP (внешние базы, Read-Only)"},
     {"id": "qwen-agent-general", "specialist": "general", "rag_only": False, "desc": "Общий помощник (беседа, calc, time)"},
 ]
 
@@ -63,6 +65,19 @@ def _public_profiles_payload() -> dict[str, object]:
         "gateway_url": f"http://{HOST}:{PORT}/v1",
         "gateway_models": [m["id"] for m in OPENAI_GATEWAY_MODELS],
     }
+
+
+def _public_mcp_payload() -> dict[str, object]:
+    db_path, legacy = agent._db_paths()
+    rows = memory_store.list_mcp_servers(db_path=db_path, legacy_json=legacy)
+    servers: list[dict[str, object]] = []
+    for r in rows:
+        item = dict(r)
+        env_var = str(item.get("auth_env_var") or "")
+        item["auth_configured"] = bool(llm_adapter.resolve_api_key(env_var)) if env_var else True
+        servers.append(item)
+    audit = memory_store.list_mcp_audit(limit=30, db_path=db_path, legacy_json=legacy)
+    return {"servers": servers, "audit": audit}
 
 
 def _extract_openai_text(content: object) -> str:
@@ -182,6 +197,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/llm/profiles":
             self.send_json(_public_profiles_payload())
+            return
+        if path == "/api/mcp/servers":
+            self.send_json(_public_mcp_payload())
             return
         if path == "/api/evals/history":
             db_path, legacy = agent._db_paths()
@@ -752,6 +770,153 @@ class AgentHandler(BaseHTTPRequestHandler):
                 )
                 runs = memory_store.list_eval_runs(limit=20, db_path=db_path, legacy_json=legacy)
             self.send_json({"ok": True, "summary": summary, "runs": runs})
+            return
+
+        if self.path == "/api/mcp/servers/save":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            try:
+                name = str(data.get("name", "")).strip()
+                transport = str(data.get("transport", "stdio")).strip().lower()
+                command = str(data.get("command", "")).strip()
+                raw_args = data.get("args")
+                if isinstance(raw_args, str):
+                    args = [a for a in raw_args.splitlines() if a.strip()]
+                elif isinstance(raw_args, list):
+                    args = [str(a).strip() for a in raw_args if str(a).strip()]
+                else:
+                    args = []
+                cwd = str(data.get("cwd", "")).strip()
+                url = str(data.get("url", "")).strip()
+                auth_env_var = str(data.get("auth_env_var", "")).strip()
+                raw_allowed = data.get("allowed_tools")
+                if isinstance(raw_allowed, str):
+                    allowed_tools = [t.strip() for t in raw_allowed.split(",") if t.strip()]
+                elif isinstance(raw_allowed, list):
+                    allowed_tools = [str(t).strip() for t in raw_allowed if str(t).strip()]
+                else:
+                    allowed_tools = []
+                enabled = bool(data.get("enabled", True))
+                readonly_only = bool(data.get("readonly_only", True))
+                sid_raw = str(data.get("id", "")).strip()
+                server_id = int(sid_raw) if sid_raw.isdigit() else None
+
+                mcp_client.validate_mcp_server_config(
+                    name=name,
+                    transport=transport,
+                    command=command,
+                    args=args,
+                    url=url,
+                    auth_env_var=auth_env_var,
+                )
+                db_path, legacy = agent._db_paths()
+                saved = memory_store.save_mcp_server(
+                    name=name,
+                    transport=transport,
+                    command=command,
+                    args=args,
+                    cwd=cwd,
+                    url=url,
+                    auth_env_var=auth_env_var,
+                    enabled=enabled,
+                    readonly_only=readonly_only,
+                    allowed_tools=allowed_tools,
+                    server_id=server_id,
+                    db_path=db_path,
+                    legacy_json=legacy,
+                )
+            except (mcp_client.MCPConfigError, ValueError) as err:
+                self.send_json({"error": str(err)}, status=400)
+                return
+            payload = _public_mcp_payload()
+            payload["ok"] = True
+            payload["saved"] = saved
+            self.send_json(payload)
+            return
+
+        if self.path == "/api/mcp/servers/ping":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            sid_raw = str(data.get("id", "")).strip()
+            if not sid_raw.isdigit():
+                self.send_json({"error": "Укажите числовой id MCP-сервера"}, status=400)
+                return
+            approve_pin = bool(data.get("approve_pin", True))
+            db_path, legacy = agent._db_paths()
+            try:
+                res = mcp_client.ping_and_inspect_server(
+                    int(sid_raw),
+                    approve_pin=approve_pin,
+                    db_path=db_path,
+                    legacy_json=legacy,
+                )
+            except mcp_client.MCPConfigError as err:
+                self.send_json({"error": str(err)}, status=404)
+                return
+            payload = _public_mcp_payload()
+            payload["ping"] = res
+            payload["ok"] = bool(res.get("ok"))
+            self.send_json(payload)
+            return
+
+        if self.path == "/api/mcp/servers/toggle":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            sid_raw = str(data.get("id", "")).strip()
+            if not sid_raw.isdigit():
+                self.send_json({"error": "Укажите числовой id MCP-сервера"}, status=400)
+                return
+            enabled = bool(data["enabled"]) if "enabled" in data else None
+            readonly_only = bool(data["readonly_only"]) if "readonly_only" in data else None
+            allowed_tools = None
+            if "allowed_tools" in data:
+                raw_a = data["allowed_tools"]
+                if isinstance(raw_a, str):
+                    allowed_tools = [t.strip() for t in raw_a.split(",") if t.strip()]
+                elif isinstance(raw_a, list):
+                    allowed_tools = [str(t).strip() for t in raw_a if str(t).strip()]
+            db_path, legacy = agent._db_paths()
+            srv = memory_store.get_mcp_server(server_id=int(sid_raw), db_path=db_path, legacy_json=legacy)
+            if srv is None:
+                self.send_json({"error": "MCP-сервер не найден"}, status=404)
+                return
+            updated = memory_store.update_mcp_server_state(
+                int(sid_raw),
+                last_status=str(srv.get("last_status", "unverified")),
+                last_error=str(srv.get("last_error", "")),
+                enabled=enabled,
+                readonly_only=readonly_only,
+                allowed_tools=allowed_tools,
+                db_path=db_path,
+                legacy_json=legacy,
+            )
+            payload = _public_mcp_payload()
+            payload["ok"] = True
+            payload["server"] = updated
+            self.send_json(payload)
+            return
+
+        if self.path == "/api/mcp/servers/delete":
+            data = self.read_json_body()
+            if data is None:
+                self.send_json({"error": "Некорректный JSON"}, status=400)
+                return
+            sid_raw = str(data.get("id", "")).strip()
+            if not sid_raw.isdigit():
+                self.send_json({"error": "Укажите числовой id MCP-сервера"}, status=400)
+                return
+            db_path, legacy = agent._db_paths()
+            ok, msg = memory_store.delete_mcp_server(int(sid_raw), db_path=db_path, legacy_json=legacy)
+            payload = _public_mcp_payload()
+            payload["ok"] = ok
+            payload["message"] = msg
+            self.send_json(payload, status=200 if ok else 404)
             return
 
         if self.path == "/v1/chat/completions":

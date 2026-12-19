@@ -318,7 +318,7 @@ class TestWebInterface(unittest.TestCase):
         st_m, d_m = self.request_json("GET", "/api/memory")
         self.assertEqual(st_m, 200)
         self.assertIn("specialists", d_m)
-        self.assertEqual(len(d_m["specialists"]), 4)
+        self.assertGreaterEqual(len(d_m["specialists"]), 5)
 
         # Записываем урок через /api/memory/lesson
         st_l, d_l = self.request_json(

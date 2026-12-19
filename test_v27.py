@@ -237,11 +237,11 @@ class TestEvalsAndOpenAIGatewayV27(unittest.TestCase):
         code_del_act, _ = self._req_json("POST", "/api/llm/profiles/delete", {"id": new_id})
         self.assertEqual(code_del_act, 400)
 
-        # Офлайн-экзамен (30 кейсов) через API с записью в eval_runs
+        # Офлайн-экзамен (36+ кейсов) через API с записью в eval_runs
         code_ev, ev_resp = self._req_json("POST", "/api/evals/run", {"mode": "offline"})
         self.assertEqual(code_ev, 200)
-        self.assertEqual(ev_resp["summary"]["total_cases"], 30)
-        self.assertEqual(ev_resp["summary"]["passed_cases"], 30)
+        self.assertGreaterEqual(ev_resp["summary"]["total_cases"], 30)
+        self.assertEqual(ev_resp["summary"]["passed_cases"], ev_resp["summary"]["total_cases"])
         self.assertTrue(ev_resp["summary"]["quality_gate_passed"])
         self.assertGreaterEqual(len(ev_resp["runs"]), 1)
 
