@@ -308,6 +308,56 @@ class TestWebInterface(unittest.TestCase):
             self.assertEqual(st_del, 200)
             self.assertEqual(d_del["status"]["user_blacklist"], [])
 
+    def test_v25_cortex_lesson_promote_and_specialist_chat(self) -> None:
+        st_m, d_m = self.request_json("GET", "/api/memory")
+        self.assertEqual(st_m, 200)
+        self.assertIn("specialists", d_m)
+        self.assertEqual(len(d_m["specialists"]), 4)
+
+        # Записываем урок через /api/memory/lesson
+        st_l, d_l = self.request_json(
+            "POST", "/api/memory/lesson", {"content": "Всегда проверяй температуру GPU", "scope": "pc"}
+        )
+        self.assertEqual(st_l, 200)
+        self.assertEqual(d_l["fact"]["layer"], "lesson")
+        self.assertEqual(d_l["fact"]["scope"], "pc")
+
+        # Добавляем заметку и повышаем её до Ядра через /api/memory/promote
+        st_a, d_a = self.request_json(
+            "POST", "/api/memory/add", {"content": "Важная временная заметка", "layer": "note", "scope": "all"}
+        )
+        self.assertEqual(st_a, 200)
+        fid = d_a["fact"]["id"]
+        self.assertEqual(d_a["fact"]["layer"], "note")
+
+        st_p, d_p = self.request_json("POST", "/api/memory/promote", {"id": fid, "action": "core"})
+        self.assertEqual(st_p, 200)
+        self.assertEqual(d_p["fact"]["layer"], "core")
+
+        # Чат с явным выбором специалиста и включённым Авто-критиком
+        with patch(
+            "agent.run_agent",
+            return_value={
+                "source": "ollama",
+                "thought": "[Системный инженер] Нужен инструмент sysinfo",
+                "action": "sysinfo",
+                "observation": "Windows 11",
+                "reply": "Система работает на Windows 11.",
+                "steps": [{"step": 1, "action": "sysinfo", "arg": "", "observation": "Windows 11"}],
+                "specialist": {"id": "pc", "name": "Системный инженер", "short": "ПК", "route_reason": "manual"},
+                "critic": {"status": "ok", "issue": ""},
+                "memory_slice_count": 2,
+            },
+        ) as mock_run:
+            st_c, d_c = self.request_json("POST", "/api/chat", {"message": "Статус ПК", "specialist": "pc"})
+            self.assertEqual(st_c, 200)
+            self.assertEqual(d_c["specialist"]["id"], "pc")
+            self.assertEqual(d_c["critic"]["status"], "ok")
+            self.assertIn("Системный инженер", d_c["trace"])
+            _, kwargs = mock_run.call_args
+            self.assertEqual(kwargs.get("specialist"), "pc")
+            self.assertTrue(kwargs.get("enable_critic"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

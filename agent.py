@@ -10,6 +10,7 @@ import memory_store
 import organizer
 import pc_diag
 import rag_store
+import swarm_router
 import tools
 from tools import (
     BASE_DIR,
@@ -52,6 +53,7 @@ BASE_SYSTEM_PROMPT = (
     '- "calc": математика. В arg передай ТОЛЬКО выражение (например "15 * 3"), НЕ вычисляй сам.\n'
     '- "time": текущее время и дата. В arg передай "".\n'
     '- "remember": запомнить факт о пользователе. В arg передай факт кратко.\n'
+    '- "learn_lesson": записать важный урок или исправление от пользователя в слой «Уроки» Cortex. В arg передай правило кратко.\n'
     '- "forget": удалить факт из памяти по номеру или слову. В arg передай номер или слово.\n'
     '- "recall": показать список долговременной памяти. В arg передай "".\n'
     '- "search_history": поиск по прошлым чатам и долговременной памяти (строго только чтение). В arg передай ключевое слово (например "South Park" или "Bannerlord").\n'
@@ -115,7 +117,7 @@ def save_memory(items: list[str]) -> None:
     memory_store.replace_all_facts(items, db_path=db_path, legacy_json=legacy)
 
 
-def tool_remember(fact: str, *, category: str | None = None) -> str:
+def tool_remember(fact: str, *, category: str | None = None, layer: str | None = None, scope: str | None = None) -> str:
     clean_fact = fact.strip()
     if not clean_fact:
         return "Нечего запоминать: передан пустой текст."
@@ -123,18 +125,43 @@ def tool_remember(fact: str, *, category: str | None = None) -> str:
     saved, _, total = memory_store.add_fact(
         clean_fact,
         category=category,
+        layer=layer,
+        scope=scope,
         db_path=db_path,
         legacy_json=legacy,
     )
     cat = saved["category"] if saved else memory_store.DEFAULT_CATEGORY
-    return f"Запомнил ({total}) [{cat}]: {clean_fact}"
+    layer_lbl = saved["layer_label"] if saved else "Заметка"
+    return f"Запомнил ({total}) [{layer_lbl} · {cat}]: {clean_fact}"
+
+
+def tool_learn_lesson(lesson: str, *, scope: str | None = None) -> str:
+    clean_lesson = lesson.strip()
+    if not clean_lesson:
+        return "Укажите текст урока или правила, которое нужно запомнить."
+    db_path, legacy = _db_paths()
+    saved, created, total = memory_store.add_lesson(
+        clean_lesson,
+        scope=scope,
+        db_path=db_path,
+        legacy_json=legacy,
+    )
+    if saved is None:
+        return "Укажите текст урока или правила, которое нужно запомнить."
+    if not created:
+        return f"Этот урок уже записан в Cortex ({saved['scope']}): {saved['content']}"
+    return f"Записал урок в Cortex ({total}) [область: {saved['scope']}]: {saved['content']}"
 
 
 def tool_recall(_: str = "") -> str:
     facts = load_facts()
     if not facts:
         return "Память пока пуста."
-    return "; ".join(f"{i}. [{f['category']}] {f['content']}" for i, f in enumerate(facts, start=1))
+    parts = []
+    for i, f in enumerate(facts, start=1):
+        status = " · архив" if not f.get("is_active", True) else ""
+        parts.append(f"{i}. [{f.get('layer_label', 'Заметка')} · {f['category']}{status}] {f['content']}")
+    return "; ".join(parts)
 
 
 def tool_forget(target: str) -> str:
@@ -190,6 +217,7 @@ TOOLS = {
     "sort_apply": tool_sort_apply,
     "sort_undo": tool_sort_undo,
     "remember": tool_remember,
+    "learn_lesson": tool_learn_lesson,
     "forget": tool_forget,
     "recall": tool_recall,
     "search_history": tool_search_history,
@@ -210,12 +238,23 @@ ROUTER_JSON_SCHEMA: dict[str, object] = {
 }
 
 
-def build_system_prompt(base_prompt: str = BASE_SYSTEM_PROMPT) -> str:
-    facts_list = load_facts()
+def build_system_prompt(base_prompt: str = BASE_SYSTEM_PROMPT, *, specialist: str = "all") -> str:
+    db_path, legacy = _db_paths()
+    facts_list = memory_store.get_facts_for_specialist(specialist, db_path=db_path, legacy_json=legacy)
     if not facts_list:
         return base_prompt
-    facts = "\n".join(f"- [{item['category']}] {item['content']}" for item in facts_list)
-    return f"{base_prompt}\n\nДолговременная память о пользователе и ноутбуке:\n{facts}"
+    core_lines = [f"- [{item['category']}] {item['content']}" for item in facts_list if item.get("layer") == "core"]
+    lesson_lines = [f"- {item['content']}" for item in facts_list if item.get("layer") == "lesson"]
+    note_lines = [f"- [{item['category']}] {item['content']}" for item in facts_list if item.get("layer") == "note"]
+
+    blocks = [base_prompt]
+    if core_lines:
+        blocks.append("Ядро памяти о пользователе и ноутбуке:\n" + "\n".join(core_lines))
+    if lesson_lines:
+        blocks.append("Важные уроки из прошлых исправлений (ОБЯЗАТЕЛЬНО учитывай!):\n" + "\n".join(lesson_lines))
+    if note_lines:
+        blocks.append("Актуальные рабочие заметки:\n" + "\n".join(note_lines))
+    return "\n\n".join(blocks)
 
 
 def call_ollama(
@@ -266,6 +305,13 @@ def _extract_after_keyword(original: str, keywords: tuple[str, ...]) -> str:
 
 def choose_action_rules(user_text: str) -> tuple[str, str]:
     text = user_text.lower().strip()
+    if text.startswith(("урок:", "урок ", "правило:")) or any(
+        word in text for word in ("запиши урок", "запомни урок")
+    ):
+        lesson = _extract_after_keyword(
+            user_text, ("запиши урок", "запомни урок", "урок:", "урок", "правило:")
+        )
+        return "learn_lesson", lesson or user_text.strip()
     if text.startswith("запомни"):
         fact = user_text.strip()[len("запомни"):].lstrip(" :,.-")
         return "remember", fact
@@ -402,8 +448,19 @@ def choose_action_llm(
     user_text: str,
     history: list[dict[str, str]] | None = None,
     steps: list[dict[str, object]] | None = None,
+    *,
+    specialist_id: str | None = None,
 ) -> tuple[str, str]:
-    messages = [{"role": "system", "content": build_system_prompt(BASE_SYSTEM_PROMPT)}]
+    if specialist_id:
+        spec = swarm_router.get_specialist(specialist_id)
+        base_prompt = str(spec["router_prompt"])
+        schema = swarm_router.build_specialist_schema(specialist_id)
+        sys_prompt = build_system_prompt(base_prompt, specialist=specialist_id)
+    else:
+        schema = ROUTER_JSON_SCHEMA
+        sys_prompt = build_system_prompt(BASE_SYSTEM_PROMPT)
+
+    messages = [{"role": "system", "content": sys_prompt}]
     if history:
         messages.extend(history[-MAX_HISTORY:])
     if steps:
@@ -419,7 +476,7 @@ def choose_action_llm(
     messages.append({"role": "user", "content": prompt})
     content = call_ollama(
         messages,
-        format_schema=ROUTER_JSON_SCHEMA,
+        format_schema=schema,
         temperature=0.0,
         num_predict=160,
     )
@@ -435,8 +492,15 @@ def synthesize_reply_llm(
     user_text: str,
     steps: list[dict[str, object]],
     history: list[dict[str, str]] | None = None,
+    *,
+    specialist_id: str | None = None,
 ) -> str:
-    messages = [{"role": "system", "content": build_system_prompt(REPLY_SYSTEM_PROMPT)}]
+    if specialist_id:
+        spec = swarm_router.get_specialist(specialist_id)
+        sys_prompt = build_system_prompt(str(spec["reply_prompt"]), specialist=specialist_id)
+    else:
+        sys_prompt = build_system_prompt(REPLY_SYSTEM_PROMPT)
+    messages = [{"role": "system", "content": sys_prompt}]
     if history:
         messages.extend(history[-MAX_HISTORY:])
     if len(steps) == 1:
@@ -541,9 +605,13 @@ def choose_action(
     user_text: str,
     history: list[dict[str, str]] | None = None,
     steps: list[dict[str, object]] | None = None,
+    *,
+    specialist_id: str | None = None,
 ) -> tuple[str, str, str]:
     try:
-        action, arg = choose_action_llm(user_text, history=history, steps=steps)
+        action, arg = choose_action_llm(
+            user_text, history=history, steps=steps, specialist_id=specialist_id
+        )
         return action, arg, "ollama"
     except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
         if steps:
@@ -619,14 +687,37 @@ def synthesize_rag_reply_llm(
     return reply
 
 
+def _call_ollama_json_helper(messages: list[dict[str, str]], schema: dict[str, object], num_predict: int = 320) -> str:
+    return call_ollama(messages, format_schema=schema, temperature=0.0, num_predict=num_predict)
+
+
 def run_agent(
     user_text: str,
     history: list[dict[str, str]] | None = None,
     *,
     rag_only: bool = False,
+    specialist: str = "auto",
+    enable_critic: bool = False,
 ) -> dict[str, object]:
+    db_path, legacy = _db_paths()
+    spec_id, route_reason = swarm_router.route_specialist(
+        user_text,
+        forced=specialist,
+        rag_only=rag_only,
+        llm_dispatch_fn=lambda msgs, sch: _call_ollama_json_helper(msgs, sch, num_predict=40),
+    )
+    spec = swarm_router.get_specialist(spec_id)
+    specialist_meta = {
+        "id": spec_id,
+        "name": str(spec["name"]),
+        "short": str(spec["short"]),
+        "route_reason": route_reason,
+    }
+    memory_slice_count = len(
+        memory_store.get_facts_for_specialist(spec_id, db_path=db_path, legacy_json=legacy)
+    )
+
     if rag_only:
-        db_path, legacy = _db_paths()
         rag_res = rag_store.search_docs(user_text, limit=5, db_path=db_path, legacy_json=legacy)
         observation = rag_store.format_search_docs_text(rag_res)
         sources = _extract_rag_sources(rag_res)
@@ -641,6 +732,7 @@ def run_agent(
         if not sources:
             source = "rag"
             reply = observation
+            critic_info = {"status": "ok", "issue": ""}
         else:
             try:
                 reply = synthesize_rag_reply_llm(user_text, rag_res, history=history)
@@ -649,6 +741,24 @@ def run_agent(
                 reply = _fallback_rag_reply(rag_res)
                 source = "rules"
 
+            if enable_critic:
+                crit = swarm_router.critic_review(
+                    user_text,
+                    reply,
+                    steps,
+                    sources=sources,
+                    rag_only=True,
+                    llm_critic_fn=(lambda m, s: _call_ollama_json_helper(m, s, num_predict=420))
+                    if source == "ollama"
+                    else None,
+                )
+                reply = crit["reply"]
+                critic_info = {"status": crit["status"], "issue": crit["issue"]}
+            else:
+                checked, issues = swarm_router.code_validate_reply(reply, steps, sources=sources, rag_only=True)
+                reply = checked
+                critic_info = {"status": "fixed" if issues else "skipped", "issue": "; ".join(issues)}
+
         if history is not None:
             history.append({"role": "user", "content": user_text})
             history.append({"role": "assistant", "content": reply})
@@ -656,13 +766,16 @@ def run_agent(
 
         return {
             "source": source,
-            "thought": "Строгий режим базы знаний (RAG) -> search_docs",
+            "thought": f"[{spec['name']}] Строгий режим базы знаний (RAG) -> search_docs",
             "action": "search_docs",
             "observation": observation,
             "reply": reply,
             "steps": steps,
             "sources": sources,
             "rag_only": True,
+            "specialist": specialist_meta,
+            "critic": critic_info,
+            "memory_slice_count": memory_slice_count,
         }
 
     steps: list[dict[str, object]] = []
@@ -672,7 +785,9 @@ def run_agent(
     rag_sources: list[dict[str, object]] = []
 
     for step_num in range(1, MAX_STEPS + 1):
-        action, arg, step_source = choose_action(user_text, history=history, steps=steps or None)
+        action, arg, step_source = choose_action(
+            user_text, history=history, steps=steps or None, specialist_id=spec_id
+        )
         if step_num == 1:
             source = step_source
 
@@ -688,7 +803,6 @@ def run_agent(
         seen_calls.add(call_key)
 
         if action == "search_docs":
-            db_path, legacy = _db_paths()
             rag_res = rag_store.search_docs(arg, limit=5, db_path=db_path, legacy_json=legacy)
             rag_sources = _extract_rag_sources(rag_res)
             observation = rag_store.format_search_docs_text(rag_res)
@@ -707,7 +821,7 @@ def run_agent(
             break
 
     if not steps:
-        thought = "Инструмент не нужен"
+        thought = f"[{spec['name']}] Инструмент не нужен"
         last_action = "answer"
         last_observation = "-"
         reply = direct_reply or ""
@@ -716,18 +830,34 @@ def run_agent(
         last_action = str(last["action"])
         last_observation = str(last["observation"])
         if len(steps) == 1:
-            thought = f"Нужен инструмент {last_action}"
+            thought = f"[{spec['name']}] Нужен инструмент {last_action}"
         else:
             chain = " -> ".join(str(s["action"]) for s in steps)
-            thought = f"Выполнена цепочка ({len(steps)} шага): {chain}"
+            thought = f"[{spec['name']}] Выполнена цепочка ({len(steps)} шага): {chain}"
 
         if source == "ollama":
             try:
-                reply = synthesize_reply_llm(user_text, steps, history=history)
+                reply = synthesize_reply_llm(user_text, steps, history=history, specialist_id=spec_id)
             except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, KeyError, ValueError):
                 reply = _fallback_reply(steps)
         else:
             reply = _fallback_reply(steps)
+
+    if enable_critic:
+        crit = swarm_router.critic_review(
+            user_text,
+            reply,
+            steps,
+            sources=rag_sources,
+            rag_only=False,
+            llm_critic_fn=(lambda m, s: _call_ollama_json_helper(m, s, num_predict=420))
+            if (steps and source == "ollama")
+            else None,
+        )
+        reply = crit["reply"]
+        critic_info = {"status": crit["status"], "issue": crit["issue"]}
+    else:
+        critic_info = {"status": "skipped", "issue": ""}
 
     if history is not None:
         history.append({"role": "user", "content": user_text})
@@ -743,6 +873,9 @@ def run_agent(
         "steps": steps,
         "sources": rag_sources,
         "rag_only": False,
+        "specialist": specialist_meta,
+        "critic": critic_info,
+        "memory_slice_count": memory_slice_count,
     }
 
 
@@ -751,7 +884,7 @@ if __name__ == "__main__":
     cli_session = memory_store.create_session(source="cli", db_path=db_path, legacy_json=legacy)
     cli_session_id = int(cli_session["id"])
     chat_history: list[dict[str, str]] = []
-    print(f"Локальный ИИ-помощник v2.4 (Локальный RAG + SQLite-память + история чатов + диагностика ПК + {OLLAMA_MODEL}).")
+    print(f"Локальный ИИ-помощник v2.5 (Микро-рой + Память Cortex + Авто-критик + RAG + {OLLAMA_MODEL}).")
     print("Введите 'выход' для завершения.\n")
     while True:
         query = input("Вы: ").strip()
@@ -759,21 +892,23 @@ if __name__ == "__main__":
             continue
         if query.lower() in ("выход", "exit", "quit"):
             break
-        result = run_agent(query, history=chat_history)
+        result = run_agent(query, history=chat_history, enable_critic=True)
+        spec_name = result.get("specialist", {}).get("name", "Агент") if isinstance(result.get("specialist"), dict) else "Агент"
+        crit_st = result.get("critic", {}).get("status", "") if isinstance(result.get("critic"), dict) else ""
         steps_list = result.get("steps", [])
         if isinstance(steps_list, list) and len(steps_list) > 1:
-            print(f"[{result['source']}] [Мысль] {result['thought']}")
+            print(f"[{result['source']} · {spec_name} · Критик:{crit_st}] [Мысль] {result['thought']}")
             for step in steps_list:
                 print(
                     f"  [Шаг {step['step']}] {step['action']}({step['arg']!r}) -> {step['observation']}"
                 )
-            trace_str = f"[{result['source']}] {result['thought']}"
+            trace_str = f"[{result['source']} · {spec_name} · Критик:{crit_st}] {result['thought']}"
         else:
             print(
-                f"[{result['source']}] [Мысль] {result['thought']} -> "
+                f"[{result['source']} · {spec_name} · Критик:{crit_st}] [Мысль] {result['thought']} -> "
                 f"[Действие] {result['action']} -> [Наблюдение] {result['observation']}"
             )
-            trace_str = f"[{result['source']}] {result['thought']} -> {result['action']} -> {result['observation']}"
+            trace_str = f"[{result['source']} · {spec_name} · Критик:{crit_st}] {result['thought']} -> {result['action']} -> {result['observation']}"
         memory_store.append_turn(
             cli_session_id,
             query,
